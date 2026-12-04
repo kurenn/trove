@@ -211,6 +211,8 @@ library sizes.
 **Unsure about:** where STEP/`occt-import-js` should live long-term; it's WASM in
 the webview today, which keeps the split clean but pays a lazy-load cost.
 **Affects:** the `index.rs` ↔ Zustand store seam.
+**Superseded in part** by "2026-08-31 — Thumbnails are generated natively at index
+time": thumbnail rendering moved to Rust; the webview keeps UI, 3D and the OBJ fallback.
 
 ### The dataset lives in the Zustand store, so the UI runs without Tauri
 
