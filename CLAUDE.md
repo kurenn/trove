@@ -9,6 +9,8 @@ Public: **github.com/kurenn/trove** · site **trove.spoolr.io** · MIT.
 
 **Before changing architecture, read `docs/decisions.md`** — what was decided, why,
 and what was rejected. Made a call that closes off an alternative? Add an entry.
+Reusable lessons from past runs: `docs/dev-loop-learnings/` (format in its `README.md`)
+and the legacy archive `docs/dev-loop-learnings.md`.
 
 ## Commands
 ```bash
@@ -34,9 +36,11 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
   STEP via lazy `occt-import-js` WASM). STL/OBJ parse off-thread in a Web Worker.
 
 ## Architecture — the core idea
-- **Native owns the filesystem** (scan, watch, SQLite index, OS handoff). **Web owns
-  the UI + 3D + thumbnail rendering.** Model files & cached thumbnails stream into the
-  webview via Tauri's **asset protocol** (`convertFileSrc`), not JSON IPC.
+- **Native owns the filesystem** (scan, watch, SQLite index, OS handoff) **and thumbnail
+  generation at index time** (STL rasterized in `thumbgen.rs`). **Web owns the UI + 3D**;
+  its Three.js thumbnail renderer is only the OBJ fallback. Model files & cached
+  thumbnails stream into the webview via Tauri's **asset protocol** (`convertFileSrc`),
+  not JSON IPC.
 - **The dataset lives in the Zustand store**, so the UI runs on **mock fixtures** in a
   plain browser (`npm run dev`) and swaps to the **live Rust index** under Tauri with
   no call-site changes. Build/verify UI in the browser; verify real behavior in Tauri.
@@ -48,8 +52,9 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
   updater) · `three/` (Viewer3D, mesh worker, thumbs) · `components/` · `screens/` ·
   `Launcher.tsx` (Quick Find window).
 - `src-tauri/src/` — `index.rs` (scan, grouping, dataset assembly, commands) · `db.rs`
-  (schema) · `watch.rs` (file watching) · `quickfind.rs` (global shortcut + launcher
-  window) · `lib.rs` (plugin registration, window events, run loop).
+  (schema) · `thumbgen.rs` (native STL rasterizer) · `model.rs` (serde mirrors of
+  `src/data/types.ts`) · `watch.rs` (file watching) · `quickfind.rs` (global shortcut +
+  launcher window) · `lib.rs` (plugin registration, window events, run loop).
 
 ## Conventions & best practices (this codebase)
 **Rust / Tauri**
@@ -62,9 +67,11 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
   a directory of only subfolders is a **container** (creator/tier). Bump `SCAN_VERSION`
   when grouping logic changes (forces a one-time rebuild on next scan).
 - **Network mounts (SMB/NFS): never auto-watch** — FSEvents over SMB fires phantom
-  events that loop the scanner. Detect via `statfs` (`is_network_path`).
+  events that loop the scanner. Detect via `is_network_path`: `statfs` on macOS, the
+  `/proc/self/mountinfo` fstype on Linux (GVFS/FUSE defeats `statfs`); Windows unimplemented.
 - Thumbnails: downscale folder images + extract embedded thumbnails from `.3mf` (zip →
-  `Metadata/plate_*.png`) and `.blend` (TEST block; handles zstd/gzip). Bound file reads
+  `Metadata/plate_*.png`) and `.blend` (TEST block; handles zstd/gzip) + rasterize STL
+  natively (`thumbgen.rs`, streaming, no decimation; a blank render writes nothing). Bound file reads
   (don't slurp a 400 MB blend). Cache as local JPEG; the grid only ever shows local.
 - **opener gotcha:** `open_path`/`open_url` are scope-gated — the capability needs
   explicit `allow` path entries; `reveal_item_in_dir` is NOT gated.
