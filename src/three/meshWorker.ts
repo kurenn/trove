@@ -1,8 +1,8 @@
 /* meshWorker.ts — parses STL/OBJ meshes OFF the main thread so thumbnail
    generation never blocks the UI. Receives raw bytes, returns geometry arrays
    (transferable) + bounding-box dims. The main thread builds a BufferGeometry and
-   renders the PNG (cheap). 3MF/STEP are NOT handled here (3MF needs DOMParser,
-   unavailable in workers) — callers skip those. */
+   renders the PNG (cheap). 3MF (threemfWorker.ts) and STEP are NOT handled
+   here — callers skip those. */
 
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";

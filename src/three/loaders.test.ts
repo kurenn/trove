@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import * as THREE from "three";
-import { fallbackTag, hasGeometry, loadMesh } from "./loaders";
+import { fallbackTag, hasGeometry, loadMesh, MAX_3MF_BYTES } from "./loaders";
 
 describe("hasGeometry", () => {
   it("is false for an empty scene — what a sliced print job parses to", () => {
@@ -45,5 +45,24 @@ describe("fallbackTag", () => {
     for (const msg of ["fetch zero.stl: 404", "STEP parse failed", undefined]) {
       expect(fallbackTag(msg)).toBe("preview image · 3D not available");
     }
+  });
+});
+
+describe("loadMesh 3MF guards", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  it("skips a sliced .gcode.3mf without reading it", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(loadMesh({ url: "mem://x", name: "/lib/Benchy.gcode.3mf", ext: "3mf" }, "#fff")).rejects.toThrow(/no 3D model/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it("skips an oversized 3MF without reading it, and says why", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const err = await loadMesh({ url: "mem://x", name: "big.3mf", ext: "3mf", size: MAX_3MF_BYTES + 1 }, "#fff").catch((e: Error) => e);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fallbackTag((err as Error).message)).toBe("preview image · file too large to preview in 3D");
   });
 });

@@ -107,6 +107,8 @@ interface Viewer3DProps {
   /** Real mesh file (absolute path under Tauri, or URL in dev). */
   filePath?: string;
   fileExt?: string;
+  /** File size in bytes, when known (skips loading a 3MF too large for the webview). */
+  fileSize?: number;
   /** Reports the model's real bounding-box size (mm) once a mesh loads. */
   onDims?: (dims: { w: number; d: number; h: number } | null) => void;
   /** Shown instead of the error overlay when the mesh can't be rendered — e.g. a
@@ -121,7 +123,7 @@ interface ViewerState {
   mode: ViewerMode; auto: boolean;
 }
 
-export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, fileExt, onDims, fallbackImage }: Viewer3DProps) {
+export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, fileExt, fileSize, onDims, fallbackImage }: Viewer3DProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<ViewerState>({
     rotY: -0.5, rotX: 0.12, dist: 4.4, dragging: false, px: 0, py: 0, mode, auto: autoRotate,
@@ -135,6 +137,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     let renderer: THREE.WebGLRenderer;
     let raf = 0;
     let disposed = false;
+    const abort = new AbortController();
     let W = mount.clientWidth, H = mount.clientHeight;
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -184,7 +187,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
       (async () => {
         try {
           const url = await assetUrl(filePath);
-          const o = await loadMesh({ url, ext: fileExt }, color);
+          const o = await loadMesh({ url, ext: fileExt, size: fileSize, name: filePath }, color, abort.signal);
           install(o);
           if (!disposed) setStatus("ok");
         } catch (err) {
@@ -241,6 +244,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
 
     return () => {
       disposed = true;
+      abort.abort();
       cancelAnimationFrame(raf);
       ro.disconnect();
       el.removeEventListener("pointerdown", onDown);
@@ -250,7 +254,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
       renderer.dispose();
       if (el.parentNode) el.parentNode.removeChild(el);
     };
-  }, [geometry, color, filePath, fileExt]);
+  }, [geometry, color, filePath, fileExt, fileSize]);
 
   useEffect(() => {
     const st = stateRef.current;

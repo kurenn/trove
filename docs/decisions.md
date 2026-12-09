@@ -22,6 +22,24 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-09 — 3MF parses in a worker with our own reader, behind size caps
+
+**Decision:** "View in 3D" on a `.3mf` parses in a Web Worker with `threemf.ts`,
+which inflates only the `.model` parts and reads their XML with a tag tokenizer.
+Files over 250 MB, and archives whose model XML exceeds 400 MB, show the preview
+picture instead. `.gcode.3mf` print jobs skip the load entirely.
+**Because:** three's `ThreeMFLoader` ran on the main thread, inflated every zip entry
+(G-code, plate pictures) and built a DOM of the whole XML; slicer projects of a few
+hundred MB froze the window with the web view at ~5 GB.
+**Rejected:** keeping `ThreeMFLoader` with only a size cap — mid-size projects still
+block for seconds and it doesn't follow `p:path` components, so many Bambu/Orca
+projects rendered nothing. A DOMParser polyfill in the worker — heavy, and still
+builds a full tree.
+**Unsure about:** the caps. In a sample, 150–235 MB projects all exceeded 400 MB of
+XML; the whole file is still fetched before that check. Colors and multi-material
+are ignored (one material, as before).
+**Affects:** `src/three/threemf.ts`, `threemfWorker.ts`, `loaders.ts`, `Viewer.tsx`.
+
 ## 2026-11-15 — Linux webview: no per-card backdrop blur
 
 **Decision:** on Linux the root element gets `no-backdrop-blur`, and cards drop

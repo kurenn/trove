@@ -128,6 +128,7 @@ export function DetailScreen({ model }: { model: Model }) {
                     autoRotate={auto && mode === "rotate"}
                     filePath={partFile?.path}
                     fileExt={partFile?.type}
+                    fileSize={partFile?.size}
                     onDims={setRealDims}
                     fallbackImage={poster}
                   />

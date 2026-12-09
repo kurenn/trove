@@ -5,14 +5,23 @@
 import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
-import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
 import { makeMaterial } from "./geometries";
+import { TOO_LARGE } from "./threemf";
 
 export interface MeshSrc {
   /** http(s) URL (dev) or Tauri asset URL. */
   url: string;
   ext: string; // stl | obj | 3mf | step
+  /** File size in bytes, when known — lets a huge 3MF skip the load entirely. */
+  size?: number;
+  /** File name or path; `.gcode.3mf` print jobs hold no mesh and skip the load. */
+  name?: string;
 }
+
+/** 3MF files above this are not loaded for the 3D view: the whole archive has to
+    sit in webview memory, and the big ones are slicer projects whose bulk is G-code
+    and pictures. They show the preview picture instead. */
+export const MAX_3MF_BYTES = 250 * 1024 * 1024;
 
 /** Center an object at the origin and fit it to ~radius 1.15 (matches buildObject). */
 export function normalize(obj: THREE.Object3D): THREE.Group {
@@ -39,8 +48,8 @@ function applyMaterial(obj: THREE.Object3D, color: string) {
   });
 }
 
-async function fetchBuffer(url: string): Promise<ArrayBuffer> {
-  const res = await fetch(url);
+async function fetchBuffer(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`fetch ${url}: ${res.status}`);
   return res.arrayBuffer();
 }
@@ -84,11 +93,38 @@ export const EMPTY_SCENE = "no 3D model in this file";
     error (404, STEP failure, no WebGL) reaches the same fallback, and a false "empty"
     claim invites deleting a good file. */
 export function fallbackTag(message: string | undefined): string {
-  return message === EMPTY_SCENE ? "preview image · no 3D model in this file" : "preview image · 3D not available";
+  if (message === EMPTY_SCENE) return "preview image · no 3D model in this file";
+  if (message === TOO_LARGE) return "preview image · file too large to preview in 3D";
+  return "preview image · 3D not available";
+}
+
+/** Parse a 3MF in a Web Worker. Rejects with "aborted" when the signal fires,
+    terminating the worker so a closed viewer stops spending CPU and memory. */
+function parse3MFInWorker(buffer: ArrayBuffer, signal?: AbortSignal): Promise<THREE.Mesh | null> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./threemfWorker.ts", import.meta.url), { type: "module" });
+    const done = () => { worker.terminate(); signal?.removeEventListener("abort", onAbort); };
+    const onAbort = () => { done(); reject(new Error("aborted")); };
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener("abort", onAbort);
+    worker.onerror = (e) => { done(); reject(new Error(e.message || "3MF worker failed")); };
+    worker.onmessage = (e: MessageEvent) => {
+      done();
+      const r = e.data;
+      if (!r.ok) { reject(new Error(r.error)); return; }
+      if (r.empty) { resolve(null); return; }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(r.position, 3));
+      geo.setAttribute("normal", new THREE.BufferAttribute(r.normal, 3));
+      geo.setIndex(new THREE.BufferAttribute(r.index, 1));
+      resolve(new THREE.Mesh(geo));
+    };
+    worker.postMessage({ buffer }, [buffer]);
+  });
 }
 
 /** Load a mesh file → normalized Group. Throws on parse failure (caller falls back). */
-export async function loadMesh(src: MeshSrc, color: string): Promise<THREE.Group> {
+export async function loadMesh(src: MeshSrc, color: string, signal?: AbortSignal): Promise<THREE.Group> {
   const ext = src.ext.toLowerCase();
   let obj: THREE.Object3D;
   if (ext === "stl") {
@@ -103,8 +139,13 @@ export async function loadMesh(src: MeshSrc, color: string): Promise<THREE.Group
     obj = new OBJLoader().parse(text);
     applyMaterial(obj, color);
   } else if (ext === "3mf") {
-    const buf = await fetchBuffer(src.url);
-    obj = new ThreeMFLoader().parse(buf);
+    // A sliced print job is G-code plus pictures: nothing to load.
+    if (/\.gcode\.3mf$/i.test(src.name ?? src.url)) throw new Error(EMPTY_SCENE);
+    if (src.size && src.size > MAX_3MF_BYTES) throw new Error(TOO_LARGE);
+    const buf = await fetchBuffer(src.url, signal);
+    const mesh = await parse3MFInWorker(buf, signal);
+    if (!mesh) throw new Error(EMPTY_SCENE);
+    obj = mesh;
     applyMaterial(obj, color);
   } else if (ext === "step" || ext === "stp") {
     const buf = await fetchBuffer(src.url);

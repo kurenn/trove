@@ -33,7 +33,9 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
   `notify` watcher, `image`/`zip`/`zstd`/`flate2` for thumbnails, plugins
   `opener` / `dialog` / `global-shortcut` / `updater` / `process`.
 - **Frontend:** React 18 + TypeScript + Vite + Zustand. Three.js (STL / OBJ / 3MF;
-  STEP via lazy `occt-import-js` WASM). STL/OBJ parse off-thread in a Web Worker.
+  STEP via lazy `occt-import-js` WASM). STL/OBJ parse off-thread in a Web Worker; 3MF
+  parses in its own worker via `threemf.ts` (only `.model` parts, size-capped) — never
+  three's `ThreeMFLoader` on the main thread (froze the app on big slicer projects).
 
 ## Architecture — the core idea
 - **Native owns the filesystem** (scan, watch, SQLite index, OS handoff) **and thumbnail
@@ -83,7 +85,7 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
 - **Procedural geometry is ONLY for mock/browser data.** A real on-disk model with no
   renderable mesh shows its cached thumbnail or a neutral tile — never a misleading shape.
 - Detail viewer: instant **poster** (cached image) + **"View in 3D"** loads the mesh on
-  demand; on load failure, fall back to the cached image (slicer `.3mf` can't render).
+  demand; on load failure, fall back to the cached image (`.gcode.3mf`, oversized 3MF).
 
 **Verification**
 - Pure logic (filtering, slim-payload fallbacks, windowing math, store actions): **`npm test`**
