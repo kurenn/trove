@@ -3,10 +3,9 @@
    (convertFileSrc) so large binaries stream through the webview, not JSON IPC. */
 
 import * as THREE from "three";
-import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
-import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { makeMaterial } from "./geometries";
 import { TOO_LARGE } from "./threemf";
+import { parseMesh, type ParsedMesh } from "./meshParse";
 
 export interface MeshSrc {
   /** http(s) URL (dev) or Tauri asset URL. */
@@ -98,57 +97,52 @@ export function fallbackTag(message: string | undefined): string {
   return "preview image · 3D not available";
 }
 
-/** Parse a 3MF in a Web Worker. Rejects with "aborted" when the signal fires,
-    terminating the worker so a closed viewer stops spending CPU and memory. */
-function parse3MFInWorker(buffer: ArrayBuffer, signal?: AbortSignal): Promise<THREE.Mesh | null> {
+/** Parse STL / OBJ / 3MF bytes in a Web Worker (one per load). Rejects with
+    "aborted" when the signal fires, terminating the worker so a closed viewer stops
+    spending CPU and memory. Without Worker (tests), parses inline. */
+async function parseOffThread(ext: string, buffer: ArrayBuffer, signal?: AbortSignal): Promise<THREE.Mesh | null> {
+  const toMesh = (r: ParsedMesh | null) => {
+    if (!r) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(r.position, 3));
+    if (r.normal) geo.setAttribute("normal", new THREE.BufferAttribute(r.normal, 3));
+    if (r.index) geo.setIndex(new THREE.BufferAttribute(r.index, 1));
+    return new THREE.Mesh(geo);
+  };
+  if (typeof Worker === "undefined") return toMesh(await parseMesh(ext, buffer));
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./threemfWorker.ts", import.meta.url), { type: "module" });
+    const worker = new Worker(new URL("./viewerWorker.ts", import.meta.url), { type: "module" });
     const done = () => { worker.terminate(); signal?.removeEventListener("abort", onAbort); };
     const onAbort = () => { done(); reject(new Error("aborted")); };
     if (signal?.aborted) { onAbort(); return; }
     signal?.addEventListener("abort", onAbort);
-    worker.onerror = (e) => { done(); reject(new Error(e.message || "3MF worker failed")); };
+    worker.onerror = (e) => { done(); reject(new Error(e.message || "mesh worker failed")); };
     worker.onmessage = (e: MessageEvent) => {
       done();
       const r = e.data;
-      if (!r.ok) { reject(new Error(r.error)); return; }
-      if (r.empty) { resolve(null); return; }
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.BufferAttribute(r.position, 3));
-      geo.setAttribute("normal", new THREE.BufferAttribute(r.normal, 3));
-      geo.setIndex(new THREE.BufferAttribute(r.index, 1));
-      resolve(new THREE.Mesh(geo));
+      if (!r.ok) reject(new Error(r.error));
+      else resolve(r.empty ? null : toMesh(r));
     };
-    worker.postMessage({ buffer }, [buffer]);
+    worker.postMessage({ ext, buffer }, [buffer]);
   });
 }
 
 /** Load a mesh file → normalized Group. Throws on parse failure (caller falls back). */
 export async function loadMesh(src: MeshSrc, color: string, signal?: AbortSignal): Promise<THREE.Group> {
   const ext = src.ext.toLowerCase();
-  let obj: THREE.Object3D;
-  if (ext === "stl") {
-    const buf = await fetchBuffer(src.url);
-    const geo = new STLLoader().parse(buf);
-    geo.computeVertexNormals();
-    obj = new THREE.Mesh(geo, makeMaterial(color, false));
-  } else if (ext === "obj") {
-    const res = await fetch(src.url);
-    if (!res.ok) throw new Error(`fetch ${src.url}: ${res.status}`);
-    const text = await res.text();
-    obj = new OBJLoader().parse(text);
-    applyMaterial(obj, color);
-  } else if (ext === "3mf") {
-    // A sliced print job is G-code plus pictures: nothing to load.
-    if (/\.gcode\.3mf$/i.test(src.name ?? src.url)) throw new Error(EMPTY_SCENE);
-    if (src.size && src.size > MAX_3MF_BYTES) throw new Error(TOO_LARGE);
+  let obj: THREE.Object3D | null;
+  if (ext === "stl" || ext === "obj" || ext === "3mf") {
+    if (ext === "3mf") {
+      // A sliced print job is G-code plus pictures: nothing to load.
+      if (/\.gcode\.3mf$/i.test(src.name ?? src.url)) throw new Error(EMPTY_SCENE);
+      if (src.size && src.size > MAX_3MF_BYTES) throw new Error(TOO_LARGE);
+    }
     const buf = await fetchBuffer(src.url, signal);
-    const mesh = await parse3MFInWorker(buf, signal);
-    if (!mesh) throw new Error(EMPTY_SCENE);
-    obj = mesh;
+    obj = await parseOffThread(ext, buf, signal);
+    if (!obj) throw new Error(EMPTY_SCENE);
     applyMaterial(obj, color);
   } else if (ext === "step" || ext === "stp") {
-    const buf = await fetchBuffer(src.url);
+    const buf = await fetchBuffer(src.url, signal);
     obj = await loadStep(buf, color);
   } else {
     throw new Error(`unsupported mesh type: ${ext}`);

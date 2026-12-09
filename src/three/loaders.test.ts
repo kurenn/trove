@@ -66,3 +66,22 @@ describe("loadMesh 3MF guards", () => {
     expect(fallbackTag((err as Error).message)).toBe("preview image · file too large to preview in 3D");
   });
 });
+
+describe("loadMesh STL/OBJ", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  it("loads an ASCII STL and keeps its normals", async () => {
+    const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 20 0\nendloop\nendfacet\nendsolid t\n";
+    vi.stubGlobal("fetch", async () => new Response(stl));
+    const g = await loadMesh({ url: "mem://t.stl", ext: "stl" }, "#fff");
+    expect(g.userData.dims.x).toBeCloseTo(10);
+    expect(g.userData.dims.y).toBeCloseTo(20);
+  });
+  it("loads every object in an OBJ, not just the first", async () => {
+    const obj = "o a\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no b\nv 5 0 0\nv 6 0 0\nv 5 1 0\nf 4 5 6\n";
+    vi.stubGlobal("fetch", async () => new Response(obj));
+    const g = await loadMesh({ url: "mem://t.obj", ext: "obj" }, "#fff");
+    expect(g.userData.dims.x).toBeCloseTo(6);
+  });
+});

@@ -33,9 +33,11 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
   `notify` watcher, `image`/`zip`/`zstd`/`flate2` for thumbnails, plugins
   `opener` / `dialog` / `global-shortcut` / `updater` / `process`.
 - **Frontend:** React 18 + TypeScript + Vite + Zustand. Three.js (STL / OBJ / 3MF;
-  STEP via lazy `occt-import-js` WASM). STL/OBJ parse off-thread in a Web Worker; 3MF
-  parses in its own worker via `threemf.ts` (only `.model` parts, size-capped) — never
-  three's `ThreeMFLoader` on the main thread (froze the app on big slicer projects).
+  STEP via lazy `occt-import-js` WASM). Nothing but STEP parses on the main thread:
+  thumbnails use the shared `meshWorker.ts`; the 3D viewer spawns a per-load, abortable
+  `viewerWorker.ts` (`meshParse.ts`). 3MF goes through `threemf.ts` (only `.model` parts,
+  native inflate, byte tokenizer, size-capped) — never three's `ThreeMFLoader` (froze
+  the app on big slicer projects).
 
 ## Architecture — the core idea
 - **Native owns the filesystem** (scan, watch, SQLite index, OS handoff) **and thumbnail
