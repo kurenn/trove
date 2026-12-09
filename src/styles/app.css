@@ -183,6 +183,16 @@
   background: color-mix(in srgb, var(--surface) 82%, transparent); color: var(--ink); backdrop-filter: blur(6px);
   display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono);
 }
+/* Linux webview: no per-card blur layers (see main.tsx) — a more opaque fill
+   reads the same over a thumbnail and scrolls smoothly. */
+.no-backdrop-blur .card-fav { backdrop-filter: none; background: color-mix(in srgb, var(--surface) 90%, transparent); }
+.no-backdrop-blur .card-badge { backdrop-filter: none; background: color-mix(in srgb, var(--surface) 94%, transparent); }
+.no-backdrop-blur .content { scroll-behavior: auto; }
+/* "Similar models" strip: equal-width cards with a square picture, whatever the
+   picture's own shape — they used to stretch to their image's size. */
+.mini-card { flex: 0 0 180px; width: 180px; }
+.mini-card .spool-thumb { aspect-ratio: 1; width: 100%; }
+.mini-card .spool-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .card-body { padding: var(--pad); display: flex; flex-direction: column; gap: 7px; flex: 1; }
 .card-title { font-family: var(--font-display); font-weight: 700; font-size: 15.5px; letter-spacing: -.01em; line-height: 1.2; }
 .card-meta { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink-2); }
@@ -217,11 +227,16 @@
 .facets { position: sticky; top: 20px; display: flex; flex-direction: column; gap: 4px; }
 .facet { border-bottom: 1px solid var(--line); padding: 14px 0; }
 .facet:first-child { padding-top: 0; }
-.facet-h { display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-weight: 700; font-size: 13.5px; font-family: var(--font-display); }
+/* Keep collapsed group headers accessible from the keyboard. */
+.facet-h { display: flex; align-items: center; justify-content: space-between; cursor: pointer; width: 100%; height: auto; min-height: 0; line-height: inherit; letter-spacing: inherit; background: none; border: 0; border-radius: 0; box-shadow: none; padding: 0; margin: 0; color: inherit; font: inherit; text-align: left; font-weight: 700; font-size: 13.5px; font-family: var(--font-display); }
+.facet-h:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-sm); }
 .facet-body { margin-top: 12px; display: flex; flex-direction: column; gap: 9px; }
-.check { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--ink-2); cursor: pointer; }
-.check input { display: none; }
+.facet-body[hidden] { display: none; }
+.check { position: relative; display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--ink-2); cursor: pointer; }
+/* Visually hidden rather than removed from layout so the checkbox stays focusable. */
+.check input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); }
 .check .box { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--line-2); display: flex; align-items: center; justify-content: center; color: transparent; flex-shrink: 0; transition: all .14s; }
+.check input:focus-visible + .box { outline: 2px solid var(--accent); outline-offset: 2px; }
 .check input:checked + .box { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .check:hover { color: var(--ink); }
 .check .ct { margin-left: auto; font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
@@ -393,7 +408,7 @@
 .viewer-error { color: var(--ink-2); padding: 24px; text-align: center; }
 .viewer-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--surface-2); z-index: 2; }
 .viewer-fallback img { width: 100%; height: 100%; object-fit: contain; }
-.viewer-fallback-tag { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); font-family: var(--font-mono); font-size: 11px; color: #fff; background: color-mix(in srgb, var(--ink) 55%, transparent); padding: 4px 9px; border-radius: 7px; backdrop-filter: blur(6px); }
+.viewer-fallback-tag { position: absolute; bottom: 62px; left: 50%; transform: translateX(-50%); font-family: var(--font-mono); font-size: 11px; color: #fff; background: rgba(0, 0, 0, 0.65); padding: 4px 9px; border-radius: 7px; backdrop-filter: blur(6px); }
 .viewer-typetile { font-family: var(--font-mono); font-weight: 700; font-size: 22px; letter-spacing: .08em; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--line); padding: 18px 26px; border-radius: var(--r-md); }
 .spool-thumb.is-loading .spool-thumb-ph { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0%,100% { opacity: .5; } 50% { opacity: .9; } }

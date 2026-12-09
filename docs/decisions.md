@@ -22,6 +22,41 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-09 — 3MF parses in a worker with our own reader, behind size caps
+
+**Decision:** "View in 3D" parses STL, OBJ and 3MF in a per-load Web Worker
+(`viewerWorker.ts`), aborted when the viewer closes. 3MF uses our own `threemf.ts`:
+it inflates only the `.model` parts (native `DecompressionStream`, fflate fallback)
+and scans their XML bytes with a hand-rolled tokenizer.
+Files over 250 MB, and archives whose model XML exceeds 400 MB, show the preview
+picture instead. `.gcode.3mf` print jobs skip the load entirely.
+**Because:** three's `ThreeMFLoader` ran on the main thread, inflated every zip entry
+(G-code, plate pictures) and built a DOM of the whole XML; slicer projects of a few
+hundred MB froze the window with the web view at ~5 GB.
+**Rejected:** keeping `ThreeMFLoader` with only a size cap — mid-size projects still
+block for seconds and it doesn't follow `p:path` components, so many Bambu/Orca
+projects rendered nothing. A DOMParser polyfill in the worker — heavy, and still
+builds a full tree.
+**Unsure about:** the caps. In a sample, 150–235 MB projects all exceeded 400 MB of
+XML; the whole file is still fetched before that check. Colors and multi-material
+are ignored (one material, as before).
+A regex tokenizer over decoded strings was 2× slower on a 232 MB-XML project
+(3.4 s → 1.8 s end to end, NAS read excluded).
+**Affects:** `src/three/threemf.ts`, `meshParse.ts`, `viewerWorker.ts`, `loaders.ts`, `Viewer.tsx`.
+
+## 2026-11-15 — Linux webview: no per-card backdrop blur
+
+**Decision:** on Linux the root element gets `no-backdrop-blur`, and cards drop
+`backdrop-filter` on the heart button and badges for a more opaque fill; smooth
+scrolling is off there too. The overrides cover the heart button, badge and content
+scroll; badges added later carry their own overrides next to their styles.
+**Because:** scrolling the grid stuttered on WebKitGTK, which blurs in software — one
+layer per badge per card. This is a likely cause, not a measured one.
+**Rejected:** removing the blur everywhere — it is fine on macOS/Windows webviews.
+**Unsure about:** whether this was the whole problem; a dev build (unminified React,
+unoptimized Rust) is slow in its own right, so judge it in a release build.
+**Affects:** `main.tsx`, `app.css`.
+
 ## 2026-09-17 — After an update that changes indexing, prompt a reindex; never auto-rescan
 
 **Decision:** each library reports `stale` when its stored `scan_version:{id}` marker

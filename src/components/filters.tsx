@@ -1,18 +1,22 @@
 /* filters.tsx — FacetGroup, FiltersPanel, Toolbar. */
 
-import { useMemo, useState, type ReactNode, type Dispatch, type SetStateAction } from "react";
+import { useId, useMemo, useState, type ReactNode, type Dispatch, type SetStateAction } from "react";
 import { Icon } from "./Icons";
 import { useDataset } from "../data/dataset";
 import type { Filters, Model } from "../data/types";
 
-export function FacetGroup({ title, children, defaultOpen = true }: { title: ReactNode; children: ReactNode; defaultOpen?: boolean }) {
+/** A collapsible filter group. Starts collapsed so the panel opens as a short
+    list of headings; pass `defaultOpen` for a group that has a filter set, so an
+    active filter is never hidden. */
+export function FacetGroup({ title, children, defaultOpen = false }: { title: ReactNode; children: ReactNode; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
+  const bodyId = useId();
   return (
     <div className="facet">
-      <div className="facet-h" onClick={() => setOpen(!open)}>
+      <button type="button" className="facet-h" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(!open)}>
         {title}<Icon name={open ? "chevronDown" : "chevronRight"} size={16} style={{ color: "var(--ink-3)" }} />
-      </div>
-      {open && <div className="facet-body">{children}</div>}
+      </button>
+      <div className="facet-body" id={bodyId} hidden={!open}>{children}</div>
     </div>
   );
 }
@@ -47,14 +51,14 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
     setF((s) => ({ ...s, [key]: s[key].includes(val) ? s[key].filter((x) => x !== val) : [...s[key], val] }));
   return (
     <div className="facets">
-      <FacetGroup title="Print readiness">
+      <FacetGroup title="Print readiness" defaultOpen={f.supportFree}>
         <label className="check">
           <input type="checkbox" checked={f.supportFree} onChange={() => setF((s) => ({ ...s, supportFree: !s.supportFree }))} />
           <span className="box"><Icon name="check" size={13} /></span>Support-free only
           <span className="ct">{counts.supportFree}</span>
         </label>
       </FacetGroup>
-      <FacetGroup title="Tags">
+      <FacetGroup title="Tags" defaultOpen={f.tags.length > 0}>
         {S.ALL_TAGS.slice(0, 10).map((t) => (
           <label key={t} className="check">
             <input type="checkbox" checked={f.tags.includes(t)} onChange={() => toggle("tags", t)} />
@@ -63,7 +67,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
           </label>
         ))}
       </FacetGroup>
-      <FacetGroup title="File type">
+      <FacetGroup title="File type" defaultOpen={f.types.length > 0}>
         {S.FILE_TYPES.map((t) => (
           <label key={t} className="check">
             <input type="checkbox" checked={f.types.includes(t)} onChange={() => toggle("types", t)} />
@@ -72,7 +76,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
           </label>
         ))}
       </FacetGroup>
-      <FacetGroup title="License" defaultOpen={false}>
+      <FacetGroup title="License" defaultOpen={f.licenses.length > 0}>
         {S.LICENSES.map((t) => (
           <label key={t} className="check">
             <input type="checkbox" checked={f.licenses.includes(t)} onChange={() => toggle("licenses", t)} />

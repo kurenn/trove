@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { buildObject } from "./geometries";
-import { loadMesh } from "./loaders";
+import { fallbackTag, loadMesh } from "./loaders";
 import { assetUrl } from "../lib/tauri";
 import { Icon } from "../components/Icons";
 import { useApp } from "../lib/store";
@@ -107,6 +107,8 @@ interface Viewer3DProps {
   /** Real mesh file (absolute path under Tauri, or URL in dev). */
   filePath?: string;
   fileExt?: string;
+  /** File size in bytes, when known (skips loading a 3MF too large for the webview). */
+  fileSize?: number;
   /** Reports the model's real bounding-box size (mm) once a mesh loads. */
   onDims?: (dims: { w: number; d: number; h: number } | null) => void;
   /** Shown instead of the error overlay when the mesh can't be rendered — e.g. a
@@ -121,12 +123,13 @@ interface ViewerState {
   mode: ViewerMode; auto: boolean;
 }
 
-export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, fileExt, onDims, fallbackImage }: Viewer3DProps) {
+export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, fileExt, fileSize, onDims, fallbackImage }: Viewer3DProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<ViewerState>({
     rotY: -0.5, rotX: 0.12, dist: 4.4, dragging: false, px: 0, py: 0, mode, auto: autoRotate,
   });
   const [status, setStatus] = useState<"ok" | "loading" | "error">("ok");
+  const [errMsg, setErrMsg] = useState<string | undefined>();
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -134,10 +137,12 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     let renderer: THREE.WebGLRenderer;
     let raf = 0;
     let disposed = false;
+    const abort = new AbortController();
     let W = mount.clientWidth, H = mount.clientHeight;
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
+      setErrMsg(undefined);
       setStatus("error");
       return;
     }
@@ -178,15 +183,17 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     // Load real mesh when a file path is supplied; else procedural geometry.
     if (filePath && fileExt) {
       setStatus("loading");
+      setErrMsg(undefined);
       (async () => {
         try {
           const url = await assetUrl(filePath);
-          const o = await loadMesh({ url, ext: fileExt }, color);
+          const o = await loadMesh({ url, ext: fileExt, size: fileSize, name: filePath }, color, abort.signal);
           install(o);
           if (!disposed) setStatus("ok");
-        } catch {
+        } catch (err) {
           if (disposed) return;
           // Honest failure — do NOT show a fake procedural shape for a real file.
+          setErrMsg(err instanceof Error ? err.message : undefined);
           setStatus("error");
           if (onDims) onDims(null);
         }
@@ -237,6 +244,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
 
     return () => {
       disposed = true;
+      abort.abort();
       cancelAnimationFrame(raf);
       ro.disconnect();
       el.removeEventListener("pointerdown", onDown);
@@ -246,7 +254,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
       renderer.dispose();
       if (el.parentNode) el.parentNode.removeChild(el);
     };
-  }, [geometry, color, filePath, fileExt]);
+  }, [geometry, color, filePath, fileExt, fileSize]);
 
   useEffect(() => {
     const st = stateRef.current;
@@ -257,7 +265,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     <div ref={mountRef} className="spool-viewer-canvas">
       {status === "loading" && <div className="viewer-loading"><Icon name="refresh" size={18} style={{ animation: "spin 1s linear infinite" }} /> loading mesh…</div>}
       {status === "error" && (fallbackImage
-        ? <div className="viewer-fallback"><img src={fallbackImage} alt="" draggable={false} /><span className="viewer-fallback-tag">preview image · 3D not available</span></div>
+        ? <div className="viewer-fallback"><img src={fallbackImage} alt="" draggable={false} /><span className="viewer-fallback-tag">{fallbackTag(errMsg)}</span></div>
         : <div className="viewer-error"><Icon name="cube" size={26} style={{ opacity: 0.4 }} /><span>Couldn't render a preview for this file.</span></div>
       )}
     </div>

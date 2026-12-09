@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { applyFilters, isReal, partCount, fileCount, librariesNeedingReindex } from "./dataset";
+import { similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex } from "./dataset";
 import { useApp } from "../lib/store";
 import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
 
@@ -250,5 +250,25 @@ describe("librariesNeedingReindex", () => {
       library({ id: "mock" }), // mock/browser rows carry no flag at all
     ];
     expect(librariesNeedingReindex(libs).map((l) => l.id)).toEqual(["old"]);
+  });
+});
+
+describe("similar", () => {
+  const seed = (models: Model[]) => useApp.setState({ data: { ...useApp.getState().data, MODELS: models } });
+  it("matches on name words and descriptive tags, never on format tags alone", () => {
+    const me = model({ id: "me", name: "Filament Swatch Holder", tags: ["3mf", "functional"] });
+    const nameMatch = model({ id: "name", name: "AMS Swatch System", tags: ["3mf"] });
+    const tagMatch = model({ id: "tag", name: "Cable Clip", tags: ["stl", "functional"] });
+    const formatOnly = model({ id: "format", name: "Dice Tower", tags: ["3mf"] }); // only shares the format
+    seed([me, nameMatch, tagMatch, formatOnly]);
+    expect(similar(me).map((m) => m.id)).toEqual(["name", "tag"]);
+    // Seed order must not decide it: a name word outweighs a tag (x3), so "name" still leads.
+    seed([me, tagMatch, nameMatch, formatOnly]);
+    expect(similar(me).map((m) => m.id)).toEqual(["name", "tag"]);
+  });
+  it("returns nothing rather than padding with unrelated models", () => {
+    const me = model({ id: "me", name: "Odd One", tags: ["3mf"] });
+    seed([me, model({ id: "x", name: "Dice Tower", tags: ["3mf"] })]);
+    expect(similar(me)).toEqual([]);
   });
 });
