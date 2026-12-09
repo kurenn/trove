@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { buildObject } from "./geometries";
-import { loadMesh } from "./loaders";
+import { fallbackTag, loadMesh } from "./loaders";
 import { assetUrl } from "../lib/tauri";
 import { Icon } from "../components/Icons";
 import { useApp } from "../lib/store";
@@ -127,6 +127,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     rotY: -0.5, rotX: 0.12, dist: 4.4, dragging: false, px: 0, py: 0, mode, auto: autoRotate,
   });
   const [status, setStatus] = useState<"ok" | "loading" | "error">("ok");
+  const [errMsg, setErrMsg] = useState<string | undefined>();
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -138,6 +139,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
+      setErrMsg(undefined);
       setStatus("error");
       return;
     }
@@ -178,15 +180,17 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     // Load real mesh when a file path is supplied; else procedural geometry.
     if (filePath && fileExt) {
       setStatus("loading");
+      setErrMsg(undefined);
       (async () => {
         try {
           const url = await assetUrl(filePath);
           const o = await loadMesh({ url, ext: fileExt }, color);
           install(o);
           if (!disposed) setStatus("ok");
-        } catch {
+        } catch (err) {
           if (disposed) return;
           // Honest failure — do NOT show a fake procedural shape for a real file.
+          setErrMsg(err instanceof Error ? err.message : undefined);
           setStatus("error");
           if (onDims) onDims(null);
         }
@@ -257,7 +261,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
     <div ref={mountRef} className="spool-viewer-canvas">
       {status === "loading" && <div className="viewer-loading"><Icon name="refresh" size={18} style={{ animation: "spin 1s linear infinite" }} /> loading mesh…</div>}
       {status === "error" && (fallbackImage
-        ? <div className="viewer-fallback"><img src={fallbackImage} alt="" draggable={false} /><span className="viewer-fallback-tag">preview image · 3D not available</span></div>
+        ? <div className="viewer-fallback"><img src={fallbackImage} alt="" draggable={false} /><span className="viewer-fallback-tag">{fallbackTag(errMsg)}</span></div>
         : <div className="viewer-error"><Icon name="cube" size={26} style={{ opacity: 0.4 }} /><span>Couldn't render a preview for this file.</span></div>
       )}
     </div>
