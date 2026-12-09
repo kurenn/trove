@@ -22,6 +22,18 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-11-15 — Linux webview: no per-card backdrop blur
+
+**Decision:** on Linux the root element gets `no-backdrop-blur`, and cards drop
+`backdrop-filter` on the heart button and badges for a more opaque fill; smooth
+scrolling is off there too. This PR carries the three overrides that apply to the current cards (heart button, badge, content scroll); later badges add their own overrides with their styles.
+**Because:** scrolling the grid stuttered on WebKitGTK, which blurs in software — one
+layer per badge per card. This is a likely cause, not a measured one.
+**Rejected:** removing the blur everywhere — it is fine on macOS/Windows webviews.
+**Unsure about:** whether this was the whole problem; a dev build (unminified React,
+unoptimized Rust) is slow in its own right, so judge it in a release build.
+**Affects:** `main.tsx`, `app.css`.
+
 ## 2026-09-17 — After an update that changes indexing, prompt a reindex; never auto-rescan
 
 **Decision:** each library reports `stale` when its stored `scan_version:{id}` marker

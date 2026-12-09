@@ -3,6 +3,16 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
+## [Unreleased]
+### Fixed
+- **STEP files load again.** The STEP loader couldn't find its WebAssembly module, so "View in 3D" on a STEP file always fell back to the placeholder.
+- **"Similar models" means similar.** It counted the format tag every model carries (`3mf`), so it listed four arbitrary models. It now matches on words in the name, descriptive tags and the collection, and hides itself when nothing matches. The small cards are equal-sized and show file facts instead of an empty "· g".
+- **3D view: a way back, and no more empty stage.** When a preview picture is available, *Picture* returns to it from the 3D view. Files that parse without a 3D model, including some sliced print jobs (`.gcode.3mf`), show the picture with an explanation instead of an empty stage; without a picture, they show an error.
+- **Missing OBJ files show the right message.** When a preview picture is available, a missing OBJ now says 3D is unavailable instead of claiming the file contains no 3D model.
+- **List view is a list again.** In libraries large enough to be windowed (more than 150 models shown), switching from grid to list kept the grid's columns and squeezed the rows into three narrow cards.
+- **Filters open as a short list.** Filter groups start collapsed; a group with an active filter starts open. The group headings are now real buttons and the checkboxes can be reached with Tab, so the filters work from the keyboard. The checkboxes in the "Mount a folder" form (Libraries) can now be reached with Tab too.
+- **Smoother scrolling on Linux.** The grid no longer stacks a blur layer on every card there.
+
 ## [2.2.0]
 ### Added
 - **Models without a photo now get a real 3D preview, generated while indexing.** Previously a model whose folder had no image and no embedded thumbnail showed a blank tile, and only got a preview if you happened to scroll to its card — which meant downloading the whole mesh over the network, two at a time, and never retrying if that failed. On a 4,800-model library on a NAS, that path had produced **zero** previews and left over a thousand models blank. Previews are now rendered natively during indexing, straight from the STL, and cached like every other thumbnail. In testing this filled in 1,036 previously blank models in about 18 minutes.
