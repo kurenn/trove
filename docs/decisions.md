@@ -26,7 +26,8 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 **Decision:** on Linux the root element gets `no-backdrop-blur`, and cards drop
 `backdrop-filter` on the heart button and badges for a more opaque fill; smooth
-scrolling is off there too. This PR carries the three overrides that apply to the current cards (heart button, badge, content scroll); later badges add their own overrides with their styles.
+scrolling is off there too. The overrides cover the heart button, badge and content
+scroll; badges added later carry their own overrides next to their styles.
 **Because:** scrolling the grid stuttered on WebKitGTK, which blurs in software — one
 layer per badge per card. This is a likely cause, not a measured one.
 **Rejected:** removing the blur everywhere — it is fine on macOS/Windows webviews.

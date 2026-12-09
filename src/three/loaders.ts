@@ -67,7 +67,7 @@ async function loadStep(buf: ArrayBuffer, color: string): Promise<THREE.Group> {
   return group;
 }
 
-/** True when the object tree contains at least one mesh with vertices. */
+/** True when any node in the object tree has geometry with at least one vertex. */
 export function hasGeometry(obj: THREE.Object3D): boolean {
   let found = false;
   obj.traverse((o) => {

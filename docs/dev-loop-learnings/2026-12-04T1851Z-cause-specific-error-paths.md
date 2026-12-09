@@ -11,6 +11,6 @@ parsing (`src/three/loaders.ts`, OBJ branch), tested in
 `src/three/loaders.test.ts` ("reports a missing OBJ as unavailable rather than
 empty").
 **Tags:** error messages, failure paths, fetch, parsing, regression tests
-**Affected paths:** `src/three/loaders.ts`, `src/three/Viewer.tsx`
+**Affected paths:** `src/three/loaders.ts`, `src/three/loaders.test.ts`, `src/three/Viewer.tsx`
 **Learning:** A cause-specific error message is only as true as its weakest upstream failure path: an unchecked fetch let a missing OBJ file reach the empty-parse path and falsely claim it contained no 3D model.
 **How to apply:** Before adding copy that names a cause, trace every path reaching it and test upstream failures separately; use a generic fallback when the cause is not established.
