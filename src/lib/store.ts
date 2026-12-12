@@ -2,7 +2,7 @@
    The dataset lives here so it can be swapped from mock → Rust index at runtime. */
 
 import { create } from "zustand";
-import type { Route, Dataset, Library, Model } from "../data/types";
+import type { Route, Dataset, Library, Model, PrintStatus } from "../data/types";
 import { MOCK_DATASET } from "../data/mock";
 import { isTauri, api, loadConvert } from "./tauri";
 
@@ -79,6 +79,9 @@ interface AppState {
   addToCollection: (collectionId: string, modelId: string) => Promise<void>;
   removeFromCollection: (collectionId: string, modelId: string) => Promise<void>;
   deleteCollection: (id: string) => Promise<void>;
+  /** Set a model's print status ("" clears it). Under Tauri the backend persists it
+      and returns the rebuilt dataset; a failure toasts and leaves state untouched. */
+  setPrintStatus: (modelId: string, status: PrintStatus) => Promise<void>;
 
   setName: (n: string) => void;
   setQuickfindShortcut: (acc: string) => void;
@@ -133,6 +136,9 @@ async function resolveAssets(data: Dataset, prevThumbs: Record<string, string>) 
   for (const m of data.MODELS) if (m.thumb) seeded[m.id] = m.thumb;
   return { data, seeded };
 }
+
+/** Tail of the print-status write queue (see `setPrintStatus`). */
+let statusChain: Promise<void> = Promise.resolve();
 
 /** Browser-only: update a user collection's membership + count in place. */
 function mutateMembers(d: Dataset, collectionId: string, fn: (ms: string[]) => string[]): Dataset {
@@ -290,6 +296,9 @@ export const useApp = create<AppState>((set, get) => ({
         ...full,
         thumb: full.thumb ? conv(full.thumb) : undefined,
         preview: full.preview ? conv(full.preview) : undefined,
+        // The dataset row is authoritative for status: an edit made while this
+        // fetch was in flight must not be undone by the older snapshot.
+        printStatus: get().data.MODELS.find((m) => m.id === id)?.printStatus ?? "",
       };
       set((s) => ({ details: { ...s.details, [id]: ready } }));
     } catch (e) {
@@ -350,6 +359,35 @@ export const useApp = create<AppState>((set, get) => ({
     } else {
       const d = get().data;
       set({ data: { ...d, COLLECTIONS: d.COLLECTIONS.filter((c) => c.id !== id) } });
+    }
+  },
+  setPrintStatus: async (modelId, status) => {
+    // Patch the hydrated detail record too, so an open detail view updates without
+    // a refetch (the dataset rebuild only replaces the slim grid rows). Spreading
+    // keeps `parts` the same reference, so nothing keyed on it resets.
+    const patchDetail = (s: AppState) =>
+      s.details[modelId] ? { details: { ...s.details, [modelId]: { ...s.details[modelId], printStatus: status } } } : {};
+    if (isTauri) {
+      const write = async () => {
+        try {
+          const raw = await api.setPrintStatus(modelId, status);
+          const { data, seeded } = await resolveAssets(raw, get().thumbs);
+          set((s) => ({ data, thumbs: seeded, ...patchDetail(s) }));
+        } catch (e) {
+          get().toast(String(e));
+        }
+      };
+      // Each write returns a whole-dataset snapshot, so run them one at a time:
+      // a slow older response must never install over a newer one. A failed write
+      // toasts inside `write`, so the chain never rejects and the next still runs.
+      const run = statusChain.then(write, write);
+      statusChain = run;
+      await run;
+    } else {
+      set((s) => ({
+        data: { ...s.data, MODELS: s.data.MODELS.map((m) => (m.id === modelId ? { ...m, printStatus: status } : m)) },
+        ...patchDetail(s),
+      }));
     }
   },
 

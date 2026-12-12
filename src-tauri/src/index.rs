@@ -999,6 +999,26 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         .collect()
 }
 
+/// Deletion reconcile used by `do_scan`: remove every `models` row of this library
+/// whose id was not seen on disk, and return how many were removed. Runs under the
+/// caller's single DB lock; errors are swallowed as before. `print_status` rows are
+/// deliberately left alone (see `write_print_status`).
+fn reconcile_removed(conn: &Connection, lib_id: &str, seen: &HashSet<String>) -> u32 {
+    let mut removed = 0u32;
+    let stale: Vec<String> = conn
+        .prepare("SELECT id FROM models WHERE library_id=?1")
+        .and_then(|mut st| {
+            st.query_map(params![lib_id], |r| r.get::<_, String>(0))
+                .map(|rows| rows.flatten().filter(|id| !seen.contains(id)).collect())
+        })
+        .unwrap_or_default();
+    for id in &stale {
+        let _ = conn.execute("DELETE FROM models WHERE id=?1", params![id]);
+        removed += 1;
+    }
+    removed
+}
+
 /// Background-safe INCREMENTAL scan. Two-phase: walk the whole tree with NO DB lock
 /// held (parallel worker threads), then group directories into models (a model
 /// absorbs nested part/asset subfolders). Models whose subtree fingerprint matches
@@ -1112,17 +1132,7 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     // Reconcile deletions: any DB model for this library not seen on disk is gone.
     let mut removed = 0u32;
     if let Ok(conn) = db.0.lock() {
-        let stale: Vec<String> = conn
-            .prepare("SELECT id FROM models WHERE library_id=?1")
-            .and_then(|mut st| {
-                st.query_map(params![lib_id], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.flatten().filter(|id| !seen.contains(id)).collect())
-            })
-            .unwrap_or_default();
-        for id in &stale {
-            let _ = conn.execute("DELETE FROM models WHERE id=?1", params![id]);
-            removed += 1;
-        }
+        removed = reconcile_removed(&conn, lib_id, &seen);
     }
 
     // Rebuild the Quick Find FTS index from the freshly-updated base tables.
@@ -1557,6 +1567,16 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
         }
     }
 
+    // Batched user-set print statuses for all models in one query.
+    let mut statusmap: HashMap<String, String> = HashMap::new();
+    {
+        let mut sstmt = conn.prepare("SELECT model_id, status FROM print_status")?;
+        let srows = sstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in srows.flatten() {
+            statusmap.insert(row.0, row.1);
+        }
+    }
+
     let mut stmt = conn.prepare(
         "SELECT id, name, creator, collection, geometry, color, license, source, source_url,
                 supports, added, file_count, total_size, thumb,
@@ -1581,6 +1601,7 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
 
         let (file_types, parts_count) = agg.remove(&id).unwrap_or_default();
         let tags = tagmap.remove(&id).unwrap_or_default();
+        let print_status = statusmap.remove(&id).unwrap_or_default();
 
         models.push(Model {
             id, name, creator, collection, geometry, color, tags,
@@ -1599,7 +1620,7 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
             thumb,   // raw cache path; frontend resolves to an asset URL
             preview, // raw folder-image path; frontend resolves to an asset URL
             dim_w, dim_d, dim_h,
-            file_types, parts_count, real: true,
+            file_types, parts_count, real: true, print_status,
         });
     }
 
@@ -1806,13 +1827,15 @@ fn build_model_full(conn: &Connection, id: &str) -> rusqlite::Result<Option<Mode
         .filter_map(|t| t.ok())
         .collect();
 
+    let print_status = print_status_of(conn, &id);
+
     Ok(Some(Model {
         id, name, creator, collection, geometry, color, tags, files,
         license, source, source_url, supports, added, liked: false, desc, folder,
         parts, extras,
         print_time: None, filament: None, makes: None, volume: None,
         file_count, total_size, thumb, preview, dim_w, dim_d, dim_h,
-        file_types, parts_count, real: true,
+        file_types, parts_count, real: true, print_status,
     }))
 }
 
@@ -1903,6 +1926,49 @@ pub fn delete_collection(db: State<Db>, id: String) -> Result<Dataset, String> {
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM user_collections WHERE id=?1", params![id])
         .map_err(|e| e.to_string())?;
+    build_dataset(&conn).map_err(|e| e.to_string())
+}
+
+/// The statuses a model can carry. "" clears it (no row).
+const PRINT_STATUSES: [&str; 2] = ["queued", "printed"];
+
+fn print_status_of(conn: &Connection, model_id: &str) -> String {
+    conn.query_row("SELECT status FROM print_status WHERE model_id=?1", params![model_id], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Store (or, for "", clear) a model's print status. Kept in its own table so it
+/// survives rescans, which delete and re-insert `models` rows. Rows are keyed by
+/// model id and deliberately kept when the model disappears (a share that comes
+/// back keeps its statuses); nothing prunes them yet.
+fn write_print_status(conn: &Connection, model_id: &str, status: &str) -> Result<(), String> {
+    if status.is_empty() {
+        conn.execute("DELETE FROM print_status WHERE model_id=?1", params![model_id])
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if !PRINT_STATUSES.contains(&status) {
+        return Err(format!("Unknown print status '{status}'"));
+    }
+    conn.execute(
+        "INSERT INTO print_status (model_id,status,updated) VALUES (?1,?2,datetime('now'))
+         ON CONFLICT(model_id) DO UPDATE SET status=?2, updated=datetime('now')",
+        params![model_id, status],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Set a model's print status ("" | "queued" | "printed"). Returns the rebuilt dataset.
+/// Synchronous, so Tauri runs it on the main thread, and it waits on the DB mutex
+/// like the collection commands do (a scan's lock hold can delay it).
+#[tauri::command]
+pub fn set_print_status(db: State<Db>, model_id: String, status: String) -> Result<Dataset, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    write_print_status(&conn, &model_id, &status)?;
     build_dataset(&conn).map_err(|e| e.to_string())
 }
 
@@ -3005,6 +3071,167 @@ mod tests {
         assert_eq!(m3[0].1, "Alpha");
         assert_eq!(u3.len(), 1);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn print_status_persists_across_rescan() {
+        let root = std::env::temp_dir().join(format!("trove_ps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        touch(&root.join("Studio Voxel/Low Poly Fox/fox.stl"), 2048);
+        touch(&root.join("Studio Voxel/Dice Set/d20.stl"), 1024);
+
+        let mut conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        persist_scan(&mut conn, "lib", &root).unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        assert!(ds.models.iter().all(|m| m.print_status.is_empty()), "no status by default");
+        let fox_id = ds.models.iter().find(|m| m.name == "Low Poly Fox").unwrap().id.clone();
+
+        write_print_status(&conn, &fox_id, "queued").unwrap();
+        write_print_status(&conn, &fox_id, "printed").unwrap(); // overwrite, not a second row
+        assert_eq!(
+            write_print_status(&conn, &fox_id, "bogus"),
+            Err("Unknown print status 'bogus'".to_string()),
+            "unknown status is refused with the exact message"
+        );
+
+        // Rewrite sentinel: `persist_scan` deletes and re-inserts every model row,
+        // so a planted name must be gone afterwards. This proves the rescan below
+        // really rewrote the row before we check the status survived it.
+        conn.execute("UPDATE models SET name='__stale__' WHERE id=?1", params![fox_id]).unwrap();
+        persist_scan(&mut conn, "lib", &root).unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        assert!(ds.models.iter().all(|m| m.name != "__stale__"), "the rescan must have rewritten the model row");
+        let status = |name: &str| ds.models.iter().find(|m| m.name == name).unwrap().print_status.clone();
+        assert_eq!(status("Low Poly Fox"), "printed");
+        assert_eq!(status("Dice Set"), "");
+        // The hydrated detail record agrees with the slim grid record.
+        assert_eq!(build_model_full(&conn, &fox_id).unwrap().unwrap().print_status, "printed");
+
+        write_print_status(&conn, &fox_id, "").unwrap();
+        assert_eq!(print_status_of(&conn, &fox_id), "", "empty status clears the row");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM print_status", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn print_status_row_stays_when_model_disappears() {
+        let root = std::env::temp_dir().join(format!("trove_ps_gone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        for (id, name) in [("m_gone", "Gone"), ("m_kept", "Kept")] {
+            conn.execute(
+                "INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib',?2,?2)",
+                params![id, name],
+            )
+            .unwrap();
+        }
+        write_print_status(&conn, "m_gone", "queued").unwrap();
+
+        // The live deletion reconcile, with a `seen` set that no longer has "m_gone".
+        let seen: HashSet<String> = ["m_kept".to_string()].into_iter().collect();
+        assert_eq!(reconcile_removed(&conn, "lib", &seen), 1);
+
+        let models: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE id='m_gone'", [], |r| r.get(0)).unwrap();
+        assert_eq!(models, 0, "the vanished model row is removed");
+        let kept: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE id='m_kept'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the seen model row stays");
+
+        // Orphan policy: the status row is kept (a share that comes back keeps its statuses).
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM print_status", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "the print_status row is kept for a vanished model");
+        assert_eq!(print_status_of(&conn, "m_gone"), "queued");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn print_status_serde_contract() {
+        let root = std::env::temp_dir().join(format!("trove_ps_serde_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        touch(&root.join("Studio Voxel/Low Poly Fox/fox.stl"), 2048);
+
+        let mut conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        persist_scan(&mut conn, "lib", &root).unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        let m = ds.models.iter().find(|m| m.name == "Low Poly Fox").unwrap();
+        assert_eq!(m.print_status, "");
+
+        // Serialised key is camelCase and present even when empty.
+        let mut v = serde_json::to_value(m).unwrap();
+        assert_eq!(v["printStatus"], serde_json::json!(""));
+        assert!(v.get("print_status").is_none(), "no snake_case key");
+
+        // A payload without the field (older frontend/cache) deserialises to "".
+        v.as_object_mut().unwrap().remove("printStatus");
+        let back: crate::model::Model = serde_json::from_value(v).unwrap();
+        assert_eq!(back.print_status, "");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_db_upgrades_in_place_twice() {
+        let root = std::env::temp_dir().join(format!("trove_legacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dbp = root.join("legacy.db");
+
+        // Recreate the base schema: open once, then drop the table this change adds
+        // (IF EXISTS keeps setup from failing; the assertions below are what go red).
+        {
+            let conn = crate::db::open(&dbp).unwrap();
+            conn.execute_batch("DROP TABLE IF EXISTS print_status;").unwrap();
+            // Foreign keys are ON, so `models` needs its `libraries` parent.
+            conn.execute(
+                "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local','/legacy','idle','')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO models (id,library_id,name,folder) VALUES ('m_sentinel','lib','Sentinel','/legacy/Sentinel')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO user_collections (id,name) VALUES ('c_sentinel','Sentinel set')", []).unwrap();
+            conn.execute("INSERT INTO collection_members (collection_id,model_id) VALUES ('c_sentinel','m_sentinel')", []).unwrap();
+        }
+
+        // Upgrade in place, twice (the second open must be a no-op, not an error).
+        drop(crate::db::open(&dbp).unwrap());
+        let conn = crate::db::open(&dbp).unwrap();
+
+        let has_table = |name: &str| -> bool {
+            conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", params![name], |r| r.get::<_, i64>(0))
+                .unwrap() == 1
+        };
+        assert!(has_table("print_status"), "print_status is created on open");
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM libraries WHERE id='lib'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM models WHERE id='m_sentinel' AND name='Sentinel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM user_collections WHERE id='c_sentinel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM collection_members WHERE collection_id='c_sentinel' AND model_id='m_sentinel'"), 1);
+
+        drop(conn);
         let _ = fs::remove_dir_all(&root);
     }
 

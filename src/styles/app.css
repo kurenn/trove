@@ -187,6 +187,16 @@
    reads the same over a thumbnail and scrolls smoothly. */
 .no-backdrop-blur .card-fav { backdrop-filter: none; background: color-mix(in srgb, var(--surface) 90%, transparent); }
 .no-backdrop-blur .card-badge { backdrop-filter: none; background: color-mix(in srgb, var(--surface) 94%, transparent); }
+/* Opaque status colors keep small white labels legible over any thumbnail. */
+.status-badge.st-queued, .no-backdrop-blur .status-badge.st-queued { background: #80380f; color: #fff; }
+.status-badge.st-printed, .no-backdrop-blur .status-badge.st-printed { background: #17603a; color: #fff; }
+.no-backdrop-blur .status-badge { backdrop-filter: none; }
+.list-status { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; margin-left: 6px; display: inline-flex; align-items: center; gap: 4px; vertical-align: 1px; }
+.status-seg { display: flex; background: var(--surface-2); border-radius: var(--r-md); padding: 3px; gap: 2px; border: 1px solid var(--line); }
+.status-seg button { flex: 1; height: 32px; border: none; background: none; border-radius: var(--r-sm); color: var(--ink-2); cursor: pointer; font: inherit; font-size: 13px; font-weight: 600; }
+.status-seg button.is-active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px var(--shadow-color); }
+.status-seg button:not(.is-active):hover { background: var(--surface-3); color: var(--ink); }
+.status-seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .no-backdrop-blur .content { scroll-behavior: auto; }
 /* "Similar models" strip: equal-width cards with a square picture, whatever the
    picture's own shape — they used to stretch to their image's size. */

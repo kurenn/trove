@@ -3,12 +3,12 @@
 import { useEffect, useState } from "react";
 import { Icon, Avatar, Tag } from "../components/Icons";
 import { Thumb, Viewer3D, type ViewerMode } from "../three/Viewer";
-import { MiniCard } from "../components/cards";
-import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels } from "../data/dataset";
+import { MiniCard, StatusBadge } from "../components/cards";
+import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf } from "../data/dataset";
 import { CollectionMenu } from "../components/CollectionMenu";
 import { useApp } from "../lib/store";
 import { isTauri, revealInManager, copyText } from "../lib/tauri";
-import type { Creator, Model, ModelFile } from "../data/types";
+import type { Creator, Model, ModelFile, PrintStatus } from "../data/types";
 
 const UNKNOWN_CREATOR: Creator = { id: "", name: "Unknown", handle: "", models: 0, blurb: "", tone: "var(--ink-3)" };
 
@@ -25,6 +25,10 @@ export function DetailScreen({ model }: { model: Model }) {
   const fav = useApp((s) => s.fav);
   const onFav = useApp((s) => s.toggleFav);
   const toast = useApp((s) => s.toast);
+  const setPrintStatus = useApp((s) => s.setPrintStatus);
+  // Screen passes a snapshot; full is absent in browser mode and before hydration.
+  // The dataset row is the live source of print status in all three cases.
+  const liveRow = useApp((s) => s.data.MODELS.find((x) => x.id === model.id));
   useDataset(); // re-render if the dataset swaps
 
   // The grid ships slim models; pull the on-demand-hydrated full record (files,
@@ -33,6 +37,7 @@ export function DetailScreen({ model }: { model: Model }) {
   const full = useApp((s) => s.details[model.id]);
   useEffect(() => { if (isTauri) useApp.getState().hydrateModel(model.id); }, [model.id]);
   const m = full ?? model;
+  const status = printStatusOf(liveRow ?? m);
   const hydrating = isTauri && !full;
   const creator = creatorById(m.creator) ?? UNKNOWN_CREATOR;
   const collection = collectionById(m.collection);
@@ -54,8 +59,8 @@ export function DetailScreen({ model }: { model: Model }) {
   // alphabetically first) can be slow/unparseable and would fall back to a shape.
   const stlIdx = Math.max(0, parts.findIndex((p) => (p.files[0]?.type || "").toLowerCase() === "stl"));
   const [sel, setSel] = useState(stlIdx);
-  // Re-init selection on model change AND when hydration swaps in the real parts.
-  useEffect(() => { setSel(stlIdx); setRealDims(null); setShow3D(false); setShowAllParts(false); }, [m.id, full]);
+  // Re-init on model change or new hydrated parts, not a status-only patch to full.
+  useEffect(() => { setSel(stlIdx); setRealDims(null); setShow3D(false); setShowAllParts(false); }, [m.id, full?.parts]);
   const part = parts[sel] || parts[0];
   const partFile = part.files[0];
   // Project/source files anywhere in this model's folder tree (Blender, 3MF, etc.).
@@ -95,6 +100,12 @@ export function DetailScreen({ model }: { model: Model }) {
   const copyPath = async () => {
     try { await copyText(m.folder); toast("Path copied to clipboard"); }
     catch { toast("Path copied to clipboard"); }
+  };
+
+  // Avoid a redundant backend write when the current choice is clicked.
+  const changeStatus = (next: PrintStatus) => {
+    if (next === status) return;
+    void setPrintStatus(m.id, next);
   };
 
   return (
@@ -194,7 +205,10 @@ export function DetailScreen({ model }: { model: Model }) {
         </div>
 
         <div>
-          <h1 className="page-title" style={{ fontSize: 26 }}>{m.name}</h1>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <h1 className="page-title" style={{ fontSize: 26 }}>{m.name}</h1>
+            <StatusBadge m={m} status={status} className="list-status" />
+          </div>
           <div className="creator-card" style={{ marginTop: 14, boxShadow: "none", cursor: "pointer" }} onClick={() => nav({ name: "creator", id: creator.id })}>
             <Avatar name={creator.name} tone={creator.tone} size={42} />
             <div style={{ flex: 1 }}>
@@ -214,6 +228,16 @@ export function DetailScreen({ model }: { model: Model }) {
             </div>
             <button className="btn btn-primary" style={{ width: "100%", marginTop: 12 }} onClick={openFolder} disabled={hydrating}><Icon name="folder" size={17} /> Open folder</button>
             <button className="btn" style={{ width: "100%", marginTop: 10 }} onClick={copyPath} disabled={hydrating}><Icon name="link" size={16} /> Copy path</button>
+          </div>
+
+          <div className="panel">
+            <div className="panel-h"><Icon name="printer" size={18} /> Print status</div>
+            <div className="status-seg" role="group" aria-label="Print status">
+              <button type="button" aria-pressed={status === ""} className={status === "" ? "is-active" : ""} onClick={() => changeStatus("")}>None</button>
+              {PRINT_STATUSES.map((s) =>
+                <button key={s.id} type="button" aria-pressed={status === s.id} className={(status === s.id ? "is-active " : "") + "st-" + s.id} onClick={() => changeStatus(s.id)}>{s.label}</button>
+              )}
+            </div>
           </div>
 
           <div className="panel">

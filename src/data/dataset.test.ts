@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex } from "./dataset";
+import { similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses } from "./dataset";
 import { useApp } from "../lib/store";
+import { MOCK_DATASET } from "./mock";
 import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
 
 function library(over: Partial<Library> = {}): Library {
@@ -209,6 +210,55 @@ describe("applyFilters — facets", () => {
   it("supportFree excludes models that need supports", () => {
     const models = [model({ id: "a", supports: false }), model({ id: "b", supports: true })];
     expect(applyFilters(models, "", filters({ supportFree: true })).map((m) => m.id)).toEqual(["a"]);
+  });
+});
+
+describe("applyFilters — print status", () => {
+  const models = [
+    model({ id: "none" }),
+    model({ id: "empty", printStatus: "" }),
+    model({ id: "todo", printStatus: "queued" }),
+    model({ id: "done", printStatus: "printed" }),
+  ];
+  const ids = (f: Filters) => applyFilters(models, "", f).map((m) => m.id).sort();
+
+  it("passes all models with an empty filter and exposes status labels and counts", () => {
+    expect(ids(filters())).toEqual(["done", "empty", "none", "todo"]);
+    expect(PRINT_STATUS_LABELS).toEqual({ queued: "To print", printed: "Printed" });
+    expect(PRINT_STATUSES).toEqual([
+      { id: "queued", label: "To print" },
+      { id: "printed", label: "Printed" },
+    ]);
+    expect(printStatusLabel("")).toBe("");
+    expect(printStatusLabel("queued")).toBe("To print");
+    expect(printStatusLabel("printed")).toBe("Printed");
+    expect(countPrintStatuses(models)).toEqual({ queued: 1, printed: 1 });
+  });
+  it("exposes queued and printed mock fixtures", () => {
+    expect(MOCK_DATASET.MODELS.find((m) => m.id === "m1")?.printStatus).toBe("queued");
+    expect(MOCK_DATASET.MODELS.some((m) => m.printStatus === "printed")).toBe(true);
+  });
+  it("returns an empty label for unknown runtime statuses", () => {
+    expect(printStatusLabel("bogus" as Model["printStatus"] & string)).toBe("");
+    expect(printStatusLabel("toString" as Model["printStatus"] & string)).toBe("");
+  });
+  it("ignores unknown runtime statuses when counting", () => {
+    const unknown = "bogus" as Model["printStatus"] & string;
+    expect(countPrintStatuses([...models, model({ printStatus: unknown })])).toEqual({ queued: 1, printed: 1 });
+  });
+  it("keeps only models with the selected status", () => {
+    expect(ids(filters({ status: ["queued"] }))).toEqual(["todo"]);
+    expect(ids(filters({ status: ["printed"] }))).toEqual(["done"]);
+  });
+  it("treats several selected statuses as any-of", () => {
+    expect(ids(filters({ status: ["queued", "printed"] }))).toEqual(["done", "todo"]);
+  });
+  it("treats a missing status as empty", () => {
+    expect(ids(filters({ status: [""] }))).toEqual(["empty", "none"]);
+    expect(printStatusOf(models[0])).toBe("");
+    expect(printStatusOf(models[1])).toBe("");
+    expect(printStatusOf(models[2])).toBe("queued");
+    expect(printStatusOf(models[3])).toBe("printed");
   });
 });
 
