@@ -22,6 +22,56 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-12 — Keep print status separately and read project plates on demand
+
+**Decision:** Store per-model print status separately by model ID, preserving it
+across rescans and retaining rows when models disappear. Plate ticks are keyed by
+project path and plate number. Read plates on demand rather than during indexing.
+Compared with PR #11, `get_plates` uses `async` and `spawn_blocking`, with reads
+serialized by a process-wide mutex never held alongside the DB mutex. The
+archive-opening byte-capped reader is the bound; tail preflight is an early reject.
+Entry reads share a decompression budget, and previews are decode-limited and scaled
+to 512 px. Cache successful unchanged reads in the app cache dir, temp-then-rename
+with JSON last; failed or changed reads are not cached. The store serializes status
+writes in click order and protects completed plate ticks from stale loads; the
+dataset is authoritative for status, including across hydration. Detail shows
+loading, empty, error and retry states, plate rows and limit notes. Nothing is
+written to the library.
+**Because:** A synchronous Tauri command runs on the main thread: opening a large
+project there can freeze the window. Untrusted archives and images need bounds at
+the actual reads, and concurrent requests or late responses must not corrupt cache
+files or undo a user's latest choice. On-demand reads avoid opening every project
+on a scan, including over a network share.
+**Rejected:** Retaining the synchronous reader and per-entry limits alone — they
+leave the UI blocked and archive opening and total decompression insufficiently
+bounded. A tail-only preflight as the bound — the zip crate can find another end
+record. Screen-local plate state or status from a route snapshot — stale responses
+or non-reactive data can overwrite or hide a change. Caching failures as empty
+results would make a transient problem persist.
+**Unsure about:** Retained orphan status rows; plate ticks do not follow a renamed
+path; whether the 48 MiB decompression and 64-plate caps fit real projects; and
+release builds abort on a decoder panic despite the byte and image limits. The
+synchronous `set_print_status` and `set_plate_printed` run on the main thread and
+stay synchronous because they only take the DB lock for their database work, not
+archive reads. That lock can wait on a scan; `set_print_status` also rebuilds the
+dataset under it, and its latency on large libraries is unmeasured. The archive
+read instead moved to `async` plus `spawn_blocking`. Archive opening is byte-capped,
+not subject to a hard file-size limit.
+**Decisions for the operator:** OD1 shows a row for a single-plate project rather
+than hiding it. OD2 shows notes when plate rows are truncated or previews skipped
+rather than silently omitting them. OD3 offers no "No status" filter. These
+choices can be revisited before merge.
+**Follow-ups:** Decide on a hard file-size bound for 3MF reads, including the base
+scan-time thumbnail extractor; address overlapping collection writes and the
+shared sidebar checkbox outline; make pending ticks visible in browser mock mode;
+test `set_plate_printed` command wiring and the flaky-window lower bound. Accepted
+nits: printed-label strikethrough, last-known rows flashing on revisit, a pathless
+project's error live region mounting filled, and the confirmed-tick map living for
+the session. Consider measuring status latency.
+**Affects:** `src-tauri/src/plates.rs`, `src-tauri/src/index.rs`, `src-tauri/src/db.rs`,
+`src-tauri/src/model.rs`, `src/lib/store.ts`, `src/screens/Detail.tsx`,
+`src/components/filters.tsx`, `src/components/cards.tsx`, `src/data/dataset.ts`.
+
 ## 2026-12-09 — 3MF parses in a worker with our own reader, behind size caps
 
 **Decision:** "View in 3D" parses STL, OBJ and 3MF in a per-load Web Worker
