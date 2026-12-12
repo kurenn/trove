@@ -103,6 +103,28 @@ export interface Model {
   printStatus?: PrintStatus;
 }
 
+/** One build plate of a slicer project (.3mf). */
+export interface Plate {
+  /** 1-based plate number, as the slicer shows it. */
+  index: number;
+  /** Plate name from the project; "" when it has none. */
+  name: string;
+  /** Cached preview image (raw cache path from Rust; asset URL once the store resolves it). */
+  thumb?: string;
+  printed: boolean;
+}
+
+/** What `get_plates` returns for one file (mirrored by `PlatesResult` in model.rs). */
+export interface PlatesResult {
+  /** True iff the file is a slicer project (it has plate metadata or plate previews). */
+  project: boolean;
+  plates: Plate[];
+  /** More plates exist than were returned. */
+  truncated: boolean;
+  /** Some previews were left unread to keep the read quick. */
+  previewsSkipped: boolean;
+}
+
 /* ── Quick Find launcher results (from the Rust quick_search command) ── */
 export interface QuickFile {
   name: string;

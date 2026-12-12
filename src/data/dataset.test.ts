@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from "vitest";
-import { similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses } from "./dataset";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary } from "./dataset";
 import { useApp } from "../lib/store";
 import { MOCK_DATASET } from "./mock";
 import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
@@ -288,6 +288,60 @@ describe("slim-payload fallbacks", () => {
     expect(partCount(model({ partsCount: undefined, parts: [{ id: "p", name: "p", geometry: "vase", color: "#000", files: [] }] }))).toBe(1);
     expect(fileCount(model({ fileCount: 5, files: [] }))).toBe(5);
     expect(fileCount(model({ fileCount: undefined, files: [{ name: "a", type: "stl", size: 1 }] }))).toBe(1);
+  });
+});
+
+describe("flaky plates mock", () => {
+  it("survives a double mount and succeeds on a later retry, per file", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
+    vi.stubGlobal("window", { location: { search: "?plates=flaky" } });
+    try {
+      const file = { name: "helix_vase.3mf", type: "3mf", size: 1 };
+      // The reviewer's StrictMode probe: two mount effects before either settles.
+      const first = useApp.getState().loadPlates(file);
+      const second = useApp.getState().loadPlates(file);
+      await Promise.all([first, second]);
+      expect(useApp.getState().plates?.state).toBe("error");
+      vi.advanceTimersByTime(1000);
+      await useApp.getState().retryPlates();
+      expect(useApp.getState().plates?.state).toBe("ready");
+      await useApp.getState().loadPlates({ name: "cable_tray.3mf", type: "3mf", size: 1 });
+      expect(useApp.getState().plates?.state).toBe("error");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("plates helpers", () => {
+  const modelFile = { name: "model.3mf", type: "3mf", size: 1 };
+  const selected = { name: "selected.3mf", type: "3MF", size: 2 };
+  const mesh = { name: "mesh.stl", type: "stl", size: 3 };
+  const named = { index: 2, name: "Lid", printed: false };
+  const unnamed = { index: 3, name: "", printed: false };
+
+  it("prefers the selected part's case-insensitive 3mf without a path", () => {
+    expect(plateProject(model({ files: [modelFile] }), [mesh, selected])).toBe(selected);
+  });
+  it("falls back to the first model 3mf or undefined", () => {
+    expect(plateProject(model({ files: [mesh, selected, modelFile] }), [mesh])).toBe(selected);
+    expect(plateProject(model({ files: [modelFile] }))).toBe(modelFile);
+    expect(plateProject(model({ files: [mesh] }), [mesh])).toBeUndefined();
+  });
+  it("shows a printed count only when plates exist", () => {
+    expect(platesSummary([])).toBeNull();
+    expect(platesSummary([unnamed])).toBe("0 of 1 printed");
+    expect(platesSummary([named, { ...unnamed, printed: true }])).toBe("1 of 2 printed");
+  });
+  it("labels named and unnamed plates", () => {
+    expect(plateLabel(named)).toBe("Lid");
+    expect(plateLabel(unnamed)).toBe("Plate 3");
+  });
+  it("adds the plate number to accessible names only when named", () => {
+    expect(plateAriaLabel(named)).toBe("Lid, plate 2");
+    expect(plateAriaLabel(unnamed)).toBe("Plate 3");
   });
 });
 

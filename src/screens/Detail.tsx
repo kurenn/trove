@@ -1,10 +1,10 @@
 /* Detail.tsx — model detail: live viewer, specs, parts, folder actions, similar. */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon, Avatar, Tag } from "../components/Icons";
 import { Thumb, Viewer3D, type ViewerMode } from "../three/Viewer";
 import { MiniCard, StatusBadge } from "../components/cards";
-import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf } from "../data/dataset";
+import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateProject, plateLabel, plateAriaLabel, platesSummary } from "../data/dataset";
 import { CollectionMenu } from "../components/CollectionMenu";
 import { useApp } from "../lib/store";
 import { isTauri, revealInManager, copyText } from "../lib/tauri";
@@ -63,6 +63,30 @@ export function DetailScreen({ model }: { model: Model }) {
   useEffect(() => { setSel(stlIdx); setRealDims(null); setShow3D(false); setShowAllParts(false); }, [m.id, full?.parts]);
   const part = parts[sel] || parts[0];
   const partFile = part.files[0];
+  const project = plateProject(m, part.files);
+  const projectKey = project?.path || project?.name;
+  const plates = useApp((s) => s.plates);
+  const pendingPlates = useApp((s) => s.platesPending);
+  const loadPlates = useApp((s) => s.loadPlates);
+  const retryPlates = useApp((s) => s.retryPlates);
+  const togglePlate = useApp((s) => s.togglePlate);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const [loadingKey, setLoadingKey] = useState<string | undefined>();
+  const [retryKey, setRetryKey] = useState<string | undefined>();
+  useEffect(() => { void loadPlates(project); }, [projectKey]);
+  const currentPlates = projectKey && plates?.key === projectKey ? plates : null;
+  useEffect(() => {
+    setLoadingKey(undefined);
+    if (currentPlates?.state !== "loading") return;
+    const timer = setTimeout(() => setLoadingKey(projectKey), 300);
+    return () => clearTimeout(timer);
+  }, [projectKey, currentPlates?.state]);
+  useEffect(() => { setRetryKey(undefined); }, [projectKey]);
+  const showLoading = currentPlates?.state === "loading" && loadingKey === projectKey;
+  // Keep the heading mounted during Retry so focus survives another failure.
+  const showPlatePanel = !!currentPlates && (currentPlates.state !== "loading" || showLoading || retryKey === projectKey);
+  const showPlates = !!currentPlates && (currentPlates.state !== "ready" || currentPlates.project);
+  const summary = currentPlates?.state === "ready" ? platesSummary(currentPlates.items) : null;
   // Project/source files anywhere in this model's folder tree (Blender, 3MF, etc.).
   const sourceFiles = m.files.filter((f) => SOURCE_TYPES.includes((f.type || "").toLowerCase()));
   // Cached local image used as the instant poster (downscaled render / rendered thumb).
@@ -239,6 +263,30 @@ export function DetailScreen({ model }: { model: Model }) {
               )}
             </div>
           </div>
+
+          {showPlates && currentPlates && (
+            <div className={showPlatePanel ? "panel plate-panel" : "plate-shell"}>
+              {showPlatePanel && <h3 className="panel-h plate-heading" tabIndex={-1} ref={headingRef}>
+                <Icon name="layers" size={18} /> Plates
+                {summary && <span className="plate-count">{summary}</span>}
+              </h3>}
+              <div aria-live="polite" className="plate-live">{currentPlates.state === "loading" && showLoading ? "Reading project…" : currentPlates.state === "error" ? currentPlates.error : ""}</div>
+              {currentPlates.state === "error" && <button type="button" className="btn btn-sm plate-retry" onClick={() => { headingRef.current?.focus(); setRetryKey(projectKey); void retryPlates(); }}>Retry</button>}
+              {currentPlates.state === "ready" && (currentPlates.items.length === 0
+                ? <p className="plate-note">No plates found in this project.</p>
+                : <div className="plate-list">{currentPlates.items.map((p) => {
+                    const pending = !!pendingPlates[`${currentPlates.key}#${p.index}`];
+                    return <label key={p.index} className={"check plate-row" + (pending ? " is-pending" : "") + (p.printed ? " is-printed" : "")}>
+                      <input type="checkbox" checked={p.printed} aria-disabled={pending || undefined} aria-label={plateAriaLabel(p)} onChange={(e) => void togglePlate(currentPlates.key, p.index, e.target.checked)} />
+                      <span className="box"><Icon name="check" size={13} /></span>
+                      {p.thumb ? <img className="plate-thumb" src={p.thumb} alt="" /> : <span className="plate-thumb plate-placeholder"><Icon name="layers" size={20} /></span>}
+                      <span className="plate-label">{plateLabel(p)}</span>
+                    </label>;
+                  })}</div>)}
+              {currentPlates.state === "ready" && currentPlates.truncated && <p className="plate-note">Showing the first {currentPlates.items.length} plates</p>}
+              {currentPlates.state === "ready" && currentPlates.previewsSkipped && <p className="plate-note">Some previews were skipped to keep this quick.</p>}
+            </div>
+          )}
 
           <div className="panel">
             <div className="panel-h"><Icon name="layers" size={18} /> Collections</div>

@@ -104,6 +104,16 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             model_id TEXT PRIMARY KEY, status TEXT NOT NULL, updated TEXT NOT NULL DEFAULT ''
         );
 
+        -- Plates of a multi-plate slicer project (.3mf) the user ticked off as
+        -- printed. Keyed by the project file's absolute path + 1-based plate
+        -- index (not by model id: a model can hold several projects); a row means
+        -- printed. No FK, so it survives rescans like print_status, and a renamed
+        -- or moved project starts over.
+        CREATE TABLE IF NOT EXISTS plate_status (
+            file_path TEXT NOT NULL, plate INTEGER NOT NULL, printed_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(file_path, plate)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_models_library ON models(library_id);
         CREATE INDEX IF NOT EXISTS idx_files_model    ON files(model_id);
         CREATE INDEX IF NOT EXISTS idx_tags_model     ON tags(model_id);

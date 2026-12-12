@@ -3,7 +3,7 @@
    the current snapshot via the store, so they stay valid as data swaps. */
 
 import { useApp } from "../lib/store";
-import type { Dataset, Model, Filters, GeometryKey, Library, PrintStatus } from "./types";
+import type { Dataset, Model, ModelFile, Plate, Filters, GeometryKey, Library, PrintStatus } from "./types";
 
 /** Reactive hook — re-renders when the dataset changes (mock → Rust index). */
 export const useDataset = (): Dataset => useApp((s) => s.data);
@@ -61,6 +61,16 @@ export const PRINT_STATUSES: { id: Exclude<PrintStatus, "">; label: string }[] =
 export const printStatusOf = (m: Model): PrintStatus => m.printStatus ?? "";
 export const printStatusLabel = (s: PrintStatus) =>
   s === "queued" || s === "printed" ? PRINT_STATUS_LABELS[s] : "";
+
+/** The project belonging to the selected part, or the first one in the model. */
+export function plateProject(m: Model, selectedFiles: ModelFile[] = []): ModelFile | undefined {
+  const isProject = (f: ModelFile) => f.type.toLowerCase() === "3mf";
+  return selectedFiles.find(isProject) ?? m.files.find(isProject);
+}
+export const plateLabel = (p: Plate) => p.name || `Plate ${p.index}`;
+export const plateAriaLabel = (p: Plate) => p.name ? `${p.name}, plate ${p.index}` : `Plate ${p.index}`;
+export const platesSummary = (plates: Plate[]): string | null =>
+  plates.length ? `${plates.filter((p) => p.printed).length} of ${plates.length} printed` : null;
 
 /** Counts of set statuses for the print-status facet. */
 export function countPrintStatuses(models: Model[]): Record<Exclude<PrintStatus, "">, number> {

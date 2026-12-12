@@ -3,6 +3,7 @@
 mod db;
 mod index;
 mod model;
+mod plates;
 mod quickfind;
 mod thumbgen;
 mod watch;
@@ -108,6 +109,8 @@ pub fn run() {
             index::remove_from_collection,
             index::delete_collection,
             index::set_print_status,
+            index::get_plates,
+            index::set_plate_printed,
             index::list_libraries,
             index::add_library,
             index::rescan_library,
