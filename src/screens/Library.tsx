@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { Icon } from "../components/Icons";
 import { FiltersPanel, Toolbar } from "../components/filters";
 import { ModelResults } from "../components/cards";
-import { useDataset, applyFilters } from "../data/dataset";
+import { useDataset, applyFilters, printStatusLabel } from "../data/dataset";
 import { DEFAULT_FILTERS } from "../data/types";
 import { useApp } from "../lib/store";
 import type { Filters, Model } from "../data/types";
@@ -27,6 +27,7 @@ export function LibraryScreen() {
   const onOpen = (m: Model) => nav({ name: "model", id: m.id });
 
   const activePills: [keyof Filters, string | boolean, string][] = [
+    ...f.status.map((s) => ["status", s, printStatusLabel(s)] as [keyof Filters, string, string]),
     ...f.tags.map((t) => ["tags", t, t] as [keyof Filters, string, string]),
     ...f.types.map((t) => ["types", t, t.toUpperCase()] as [keyof Filters, string, string]),
     ...f.licenses.map((t) => ["licenses", t, t] as [keyof Filters, string, string]),

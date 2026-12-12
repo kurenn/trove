@@ -22,6 +22,34 @@ pub struct Part {
     pub files: Vec<ModelFile>,
 }
 
+/// One build plate of a slicer project (.3mf).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Plate {
+    /// 1-based plate number, as the slicer shows it.
+    pub index: u32,
+    /// The plate's name from the project, or "" when it has none.
+    pub name: String,
+    /// Cached plate preview (raw cache path; the frontend resolves it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+    /// Ticked off as printed by the user.
+    pub printed: bool,
+}
+
+/// What `get_plates` returns for one project file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatesResult {
+    /// The file is a slicer project: it has a plates config or a plate preview.
+    pub project: bool,
+    /// Plates in ascending order, at most the reader's plate limit.
+    pub plates: Vec<Plate>,
+    /// More plates exist than were returned.
+    pub truncated: bool,
+    /// Some previews were left unread to stay within the read budget.
+    pub previews_skipped: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Creator {
     pub id: String,
@@ -95,6 +123,9 @@ pub struct Model {
     /// the cached thumbnail instead of a procedural mock shape without the parts array.
     #[serde(default)]
     pub real: bool,
+    /// User-set print status: "" (none), "queued" (to print) or "printed".
+    #[serde(rename = "printStatus", default)]
+    pub print_status: String,
     /** Cached thumbnail (asset path) once rendered. */
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,

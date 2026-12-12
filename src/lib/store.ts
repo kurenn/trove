@@ -2,11 +2,26 @@
    The dataset lives here so it can be swapped from mock → Rust index at runtime. */
 
 import { create } from "zustand";
-import type { Route, Dataset, Library, Model } from "../data/types";
-import { MOCK_DATASET } from "../data/mock";
+import type { Route, Dataset, Library, Model, ModelFile, Plate, PrintStatus } from "../data/types";
+import { MOCK_DATASET, mockPlates, mockSetPlatePrinted } from "../data/mock";
 import { isTauri, api, loadConvert } from "./tauri";
 
 export type Phase = "setup" | "app";
+
+/** The Detail "Plates" panel's data. The store owns loading/ready/error so the
+    screen only renders it. `key` is the file path (file name in the browser mock). */
+export interface PlatesState {
+  key: string;
+  state: "loading" | "ready" | "error";
+  /** The file is a slicer project (only meaningful once `ready`). */
+  project: boolean;
+  items: Plate[];
+  /** More plates exist than `items` holds. */
+  truncated: boolean;
+  /** Some previews were left unread to keep the read quick. */
+  previewsSkipped: boolean;
+  error?: string;
+}
 
 export interface TweakState {
   dark: boolean;
@@ -79,6 +94,21 @@ interface AppState {
   addToCollection: (collectionId: string, modelId: string) => Promise<void>;
   removeFromCollection: (collectionId: string, modelId: string) => Promise<void>;
   deleteCollection: (id: string) => Promise<void>;
+  /** Set a model's print status ("" clears it). Under Tauri the backend persists it
+      and returns the rebuilt dataset; a failure toasts and leaves state untouched. */
+  setPrintStatus: (modelId: string, status: PrintStatus) => Promise<void>;
+
+  /** Plates of the .3mf Detail is showing (null when none is in view). */
+  plates: PlatesState | null;
+  /** In-flight plate writes keyed `${key}#${index}`; `gen` identifies the write,
+      `printed` is the value it is writing (merged over a freshly loaded list). */
+  platesPending: Record<string, { gen: number; printed: boolean }>;
+  /** Load (or, with no file, clear) the plates. Only the newest request's result applies. */
+  loadPlates: (file?: ModelFile) => Promise<void>;
+  /** Re-issue the load for the current file (the panel's Retry). */
+  retryPlates: () => Promise<void>;
+  /** Optimistically set one plate printed/not; a failed write reverts and toasts. */
+  togglePlate: (key: string, index: number, printed: boolean) => Promise<void>;
 
   setName: (n: string) => void;
   setQuickfindShortcut: (acc: string) => void;
@@ -132,6 +162,29 @@ async function resolveAssets(data: Dataset, prevThumbs: Record<string, string>) 
   const seeded: Record<string, string> = { ...prevThumbs };
   for (const m of data.MODELS) if (m.thumb) seeded[m.id] = m.thumb;
   return { data, seeded };
+}
+
+/** Tail of the print-status write queue (see `setPrintStatus`). */
+let statusChain: Promise<void> = Promise.resolve();
+
+// Plates: a monotonic request token (same idea as `searchToken`) so only the newest
+// load applies — including `loadPlates(undefined)`, which bumps it so a late result
+// for the previous file is dropped. `platesFile` is what Retry re-issues; `plateGen`
+// numbers plate writes so a superseded write's result can be told apart.
+let platesReq = 0;
+let platesFile: ModelFile | undefined;
+let plateGen = 0;
+// A load can't be ordered against a write by the backend (it snapshots ticks mid-read
+// and responses arrive in any order), so the store does it: `writeSeq` counts
+// successful plate writes, each load remembers the value it started at, and writes
+// newer than that are laid over its result. Entries a load already saw are pruned.
+let writeSeq = 0;
+const confirmed: Record<string, Record<number, { printed: boolean; seq: number }>> = {};
+
+const plateKey = (key: string, index: number) => `${key}#${index}`;
+
+function withPrinted(p: PlatesState, index: number, printed: boolean): PlatesState {
+  return { ...p, items: p.items.map((it) => (it.index === index ? { ...it, printed } : it)) };
 }
 
 /** Browser-only: update a user collection's membership + count in place. */
@@ -189,6 +242,8 @@ export const useApp = create<AppState>((set, get) => ({
   details: {},
   thumbs: {},
   scan: null,
+  plates: null,
+  platesPending: {},
 
   setPhase: (phase) => set({ phase }),
   nav: (route) => set({ route, sidebarOpen: false }),
@@ -290,6 +345,9 @@ export const useApp = create<AppState>((set, get) => ({
         ...full,
         thumb: full.thumb ? conv(full.thumb) : undefined,
         preview: full.preview ? conv(full.preview) : undefined,
+        // The dataset row is authoritative for status: an edit made while this
+        // fetch was in flight must not be undone by the older snapshot.
+        printStatus: get().data.MODELS.find((m) => m.id === id)?.printStatus ?? "",
       };
       set((s) => ({ details: { ...s.details, [id]: ready } }));
     } catch (e) {
@@ -351,6 +409,127 @@ export const useApp = create<AppState>((set, get) => ({
       const d = get().data;
       set({ data: { ...d, COLLECTIONS: d.COLLECTIONS.filter((c) => c.id !== id) } });
     }
+  },
+  setPrintStatus: async (modelId, status) => {
+    // Patch the hydrated detail record too, so an open detail view updates without
+    // a refetch (the dataset rebuild only replaces the slim grid rows). Spreading
+    // keeps `parts` the same reference, so nothing keyed on it resets.
+    const patchDetail = (s: AppState) =>
+      s.details[modelId] ? { details: { ...s.details, [modelId]: { ...s.details[modelId], printStatus: status } } } : {};
+    if (isTauri) {
+      const write = async () => {
+        try {
+          const raw = await api.setPrintStatus(modelId, status);
+          const { data, seeded } = await resolveAssets(raw, get().thumbs);
+          set((s) => ({ data, thumbs: seeded, ...patchDetail(s) }));
+        } catch (e) {
+          get().toast(String(e));
+        }
+      };
+      // Each write returns a whole-dataset snapshot, so run them one at a time:
+      // a slow older response must never install over a newer one. A failed write
+      // toasts inside `write`, so the chain never rejects and the next still runs.
+      const run = statusChain.then(write, write);
+      statusChain = run;
+      await run;
+    } else {
+      set((s) => ({
+        data: { ...s.data, MODELS: s.data.MODELS.map((m) => (m.id === modelId ? { ...m, printStatus: status } : m)) },
+        ...patchDetail(s),
+      }));
+    }
+  },
+
+  loadPlates: async (file) => {
+    // Every call bumps the token first — including the clear — so a late result for
+    // the previous file can't repopulate `plates` after Detail moved on.
+    const req = ++platesReq;
+    const startSeq = writeSeq;
+    platesFile = file;
+    if (!file) {
+      set({ plates: null });
+      return;
+    }
+    const key = file.path || file.name;
+    // Under Tauri the backend reads by path; a file without one is an unreadable project.
+    if (isTauri && !file.path) {
+      set({
+        plates: {
+          key, state: "error", project: false, items: [], truncated: false, previewsSkipped: false,
+          error: "Couldn't read this project's plates.",
+        },
+      });
+      return;
+    }
+    set({ plates: { key, state: "loading", project: false, items: [], truncated: false, previewsSkipped: false } });
+    try {
+      const res = isTauri ? await api.getPlates(file.path as string) : await mockPlates(file.name);
+      // Resolve the cached preview paths to asset URLs (as hydrateModel does).
+      const conv = await loadConvert();
+      if (req !== platesReq) return;
+      const seen = confirmed[key];
+      set((s) => ({
+        plates: {
+          key,
+          state: "ready",
+          project: res.project,
+          // Writes this read may not have seen win over it: one still in flight, then
+          // one confirmed after this load started.
+          items: res.plates.map((p) => {
+            const w = s.platesPending[plateKey(key, p.index)];
+            const c = seen?.[p.index];
+            const printed = w ? w.printed : c && c.seq > startSeq ? c.printed : p.printed;
+            return { ...p, thumb: p.thumb ? conv(p.thumb) : undefined, printed };
+          }),
+          truncated: res.truncated,
+          previewsSkipped: res.previewsSkipped,
+        },
+      }));
+      // This load has seen every write up to `startSeq`; later loads start past them too.
+      if (seen) for (const i of Object.keys(seen)) if (seen[+i].seq <= startSeq) delete seen[+i];
+    } catch (e) {
+      if (req !== platesReq) return;
+      const error = e instanceof Error ? e.message : String(e);
+      set({ plates: { key, state: "error", project: false, items: [], truncated: false, previewsSkipped: false, error } });
+    }
+  },
+  retryPlates: async () => {
+    if (platesFile) await get().loadPlates(platesFile);
+  },
+  togglePlate: async (key, index, printed) => {
+    const pk = plateKey(key, index);
+    const cur = get().plates;
+    // Only the plate list on screen; a plate with a write in flight ignores further toggles.
+    if (cur?.key !== key || cur.state !== "ready" || get().platesPending[pk]) return;
+    const gen = ++plateGen;
+    set((s) => ({
+      platesPending: { ...s.platesPending, [pk]: { gen, printed } },
+      plates: s.plates ? withPrinted(s.plates, index, printed) : s.plates,
+    }));
+    let failure: unknown;
+    let failed = false;
+    try {
+      if (isTauri) await api.setPlatePrinted(key, index, printed);
+      else mockSetPlatePrinted(key, index, printed);
+    } catch (e) {
+      failed = true;
+      failure = e;
+    }
+    const s = get();
+    // A newer write for this plate owns the entry now: this result is stale.
+    if (s.platesPending[pk]?.gen !== gen) return;
+    const { [pk]: _done, ...rest } = s.platesPending;
+    // A write that landed is remembered (even if Detail has moved on) so an older
+    // load still in flight can't undo it; see `writeSeq`.
+    if (!failed) (confirmed[key] ??= {})[index] = { printed, seq: ++writeSeq };
+    // The write is over either way. If Detail has moved to another file, the list on
+    // screen isn't this one: nothing to revert or tell the user about.
+    if (!failed || s.plates?.key !== key) {
+      set({ platesPending: rest });
+      return;
+    }
+    set({ platesPending: rest, plates: withPrinted(s.plates, index, !printed) });
+    get().toast(String(failure));
   },
 
   setName: (name) => { save(NAME_KEY, name); set({ name }); },

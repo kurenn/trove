@@ -3,7 +3,7 @@
    the current snapshot via the store, so they stay valid as data swaps. */
 
 import { useApp } from "../lib/store";
-import type { Dataset, Model, Filters, GeometryKey, Library } from "./types";
+import type { Dataset, Model, ModelFile, Plate, Filters, GeometryKey, Library, PrintStatus } from "./types";
 
 /** Reactive hook — re-renders when the dataset changes (mock → Rust index). */
 export const useDataset = (): Dataset => useApp((s) => s.data);
@@ -48,6 +48,39 @@ export function similar(model: Model): Model[] {
 export const isReal = (m: Model) => m.real ?? !!m.parts[0]?.files[0]?.path;
 export const partCount = (m: Model) => m.partsCount ?? m.parts.length;
 export const fileCount = (m: Model) => m.fileCount ?? m.files.length;
+
+/** Settable statuses, in display order; no filter option for unset. */
+export const PRINT_STATUS_LABELS: Record<Exclude<PrintStatus, "">, string> = {
+  queued: "To print",
+  printed: "Printed",
+};
+export const PRINT_STATUSES: { id: Exclude<PrintStatus, "">; label: string }[] = [
+  { id: "queued", label: PRINT_STATUS_LABELS.queued },
+  { id: "printed", label: PRINT_STATUS_LABELS.printed },
+];
+export const printStatusOf = (m: Model): PrintStatus => m.printStatus ?? "";
+export const printStatusLabel = (s: PrintStatus) =>
+  s === "queued" || s === "printed" ? PRINT_STATUS_LABELS[s] : "";
+
+/** The project belonging to the selected part, or the first one in the model. */
+export function plateProject(m: Model, selectedFiles: ModelFile[] = []): ModelFile | undefined {
+  const isProject = (f: ModelFile) => f.type.toLowerCase() === "3mf";
+  return selectedFiles.find(isProject) ?? m.files.find(isProject);
+}
+export const plateLabel = (p: Plate) => p.name || `Plate ${p.index}`;
+export const plateAriaLabel = (p: Plate) => p.name ? `${p.name}, plate ${p.index}` : `Plate ${p.index}`;
+export const platesSummary = (plates: Plate[]): string | null =>
+  plates.length ? `${plates.filter((p) => p.printed).length} of ${plates.length} printed` : null;
+
+/** Counts of set statuses for the print-status facet. */
+export function countPrintStatuses(models: Model[]): Record<Exclude<PrintStatus, "">, number> {
+  const counts = { queued: 0, printed: 0 };
+  for (const m of models) {
+    const status = printStatusOf(m);
+    if (status === "queued" || status === "printed") counts[status]++;
+  }
+  return counts;
+}
 
 export function fmtSize(bytes: number): string {
   if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + " MB";
@@ -127,6 +160,7 @@ export function applyFilters(models: Model[], query: string, f: Filters, searchI
     if (f.types.length && !f.types.some((t) => types.includes(t))) return false;
     if (f.licenses.length && !f.licenses.includes(m.license)) return false;
     if (f.supportFree && m.supports) return false;
+    if (f.status.length && !f.status.includes(printStatusOf(m))) return false;
     return true;
   });
   const sorters: Record<Filters["sort"], (a: Model, b: Model) => number> = {

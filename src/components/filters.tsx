@@ -2,8 +2,8 @@
 
 import { useId, useMemo, useState, type ReactNode, type Dispatch, type SetStateAction } from "react";
 import { Icon } from "./Icons";
-import { useDataset } from "../data/dataset";
-import type { Filters, Model } from "../data/types";
+import { useDataset, PRINT_STATUSES, countPrintStatuses } from "../data/dataset";
+import type { Filters, Model, PrintStatus } from "../data/types";
 
 /** A collapsible filter group. Starts collapsed so the panel opens as a short
     list of headings; pass `defaultOpen` for a group that has a filter set, so an
@@ -47,10 +47,22 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
     }
     return { tags, types, licenses, supportFree };
   }, [models]);
+  const statusCounts = useMemo(() => countPrintStatuses(models), [models]);
   const toggle = (key: "tags" | "types" | "licenses", val: string) =>
     setF((s) => ({ ...s, [key]: s[key].includes(val) ? s[key].filter((x) => x !== val) : [...s[key], val] }));
+  const toggleStatus = (val: PrintStatus) =>
+    setF((s) => ({ ...s, status: s.status.includes(val) ? s.status.filter((x) => x !== val) : [...s.status, val] }));
   return (
     <div className="facets">
+      <FacetGroup title="Print status" defaultOpen={f.status.length > 0}>
+        {PRINT_STATUSES.map((st) => (
+          <label key={st.id} className="check">
+            <input type="checkbox" checked={f.status.includes(st.id)} onChange={() => toggleStatus(st.id)} />
+            <span className="box"><Icon name="check" size={13} /></span>{st.label}
+            <span className="ct">{statusCounts[st.id]}</span>
+          </label>
+        ))}
+      </FacetGroup>
       <FacetGroup title="Print readiness" defaultOpen={f.supportFree}>
         <label className="check">
           <input type="checkbox" checked={f.supportFree} onChange={() => setF((s) => ({ ...s, supportFree: !s.supportFree }))} />
