@@ -3,6 +3,7 @@
 
 use crate::db::Db;
 use crate::model::*;
+use crate::plates;
 use crate::thumbgen;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -114,6 +115,13 @@ fn fnv1a(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// Cache key of a project's plates: hex of a hash over the path, size and mtime, so a
+/// changed project misses. The `plates-v2|` tag keeps it apart from other `fnv1a` keys
+/// and from the untagged keys an earlier plate cache used.
+fn plate_cache_key(path: &str, size: u64, mtime: u128) -> String {
+    format!("{:x}", fnv1a(&format!("plates-v2|{path}|{size}|{mtime}")))
 }
 
 fn geometry_for(s: &str) -> String {
@@ -999,6 +1007,26 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         .collect()
 }
 
+/// Deletion reconcile used by `do_scan`: remove every `models` row of this library
+/// whose id was not seen on disk, and return how many were removed. Runs under the
+/// caller's single DB lock; errors are swallowed as before. `print_status` rows are
+/// deliberately left alone (see `write_print_status`).
+fn reconcile_removed(conn: &Connection, lib_id: &str, seen: &HashSet<String>) -> u32 {
+    let mut removed = 0u32;
+    let stale: Vec<String> = conn
+        .prepare("SELECT id FROM models WHERE library_id=?1")
+        .and_then(|mut st| {
+            st.query_map(params![lib_id], |r| r.get::<_, String>(0))
+                .map(|rows| rows.flatten().filter(|id| !seen.contains(id)).collect())
+        })
+        .unwrap_or_default();
+    for id in &stale {
+        let _ = conn.execute("DELETE FROM models WHERE id=?1", params![id]);
+        removed += 1;
+    }
+    removed
+}
+
 /// Background-safe INCREMENTAL scan. Two-phase: walk the whole tree with NO DB lock
 /// held (parallel worker threads), then group directories into models (a model
 /// absorbs nested part/asset subfolders). Models whose subtree fingerprint matches
@@ -1112,17 +1140,7 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     // Reconcile deletions: any DB model for this library not seen on disk is gone.
     let mut removed = 0u32;
     if let Ok(conn) = db.0.lock() {
-        let stale: Vec<String> = conn
-            .prepare("SELECT id FROM models WHERE library_id=?1")
-            .and_then(|mut st| {
-                st.query_map(params![lib_id], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.flatten().filter(|id| !seen.contains(id)).collect())
-            })
-            .unwrap_or_default();
-        for id in &stale {
-            let _ = conn.execute("DELETE FROM models WHERE id=?1", params![id]);
-            removed += 1;
-        }
+        removed = reconcile_removed(&conn, lib_id, &seen);
     }
 
     // Rebuild the Quick Find FTS index from the freshly-updated base tables.
@@ -1557,6 +1575,16 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
         }
     }
 
+    // Batched user-set print statuses for all models in one query.
+    let mut statusmap: HashMap<String, String> = HashMap::new();
+    {
+        let mut sstmt = conn.prepare("SELECT model_id, status FROM print_status")?;
+        let srows = sstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in srows.flatten() {
+            statusmap.insert(row.0, row.1);
+        }
+    }
+
     let mut stmt = conn.prepare(
         "SELECT id, name, creator, collection, geometry, color, license, source, source_url,
                 supports, added, file_count, total_size, thumb,
@@ -1581,6 +1609,7 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
 
         let (file_types, parts_count) = agg.remove(&id).unwrap_or_default();
         let tags = tagmap.remove(&id).unwrap_or_default();
+        let print_status = statusmap.remove(&id).unwrap_or_default();
 
         models.push(Model {
             id, name, creator, collection, geometry, color, tags,
@@ -1599,7 +1628,7 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
             thumb,   // raw cache path; frontend resolves to an asset URL
             preview, // raw folder-image path; frontend resolves to an asset URL
             dim_w, dim_d, dim_h,
-            file_types, parts_count, real: true,
+            file_types, parts_count, real: true, print_status,
         });
     }
 
@@ -1806,13 +1835,15 @@ fn build_model_full(conn: &Connection, id: &str) -> rusqlite::Result<Option<Mode
         .filter_map(|t| t.ok())
         .collect();
 
+    let print_status = print_status_of(conn, &id);
+
     Ok(Some(Model {
         id, name, creator, collection, geometry, color, tags, files,
         license, source, source_url, supports, added, liked: false, desc, folder,
         parts, extras,
         print_time: None, filament: None, makes: None, volume: None,
         file_count, total_size, thumb, preview, dim_w, dim_d, dim_h,
-        file_types, parts_count, real: true,
+        file_types, parts_count, real: true, print_status,
     }))
 }
 
@@ -1904,6 +1935,274 @@ pub fn delete_collection(db: State<Db>, id: String) -> Result<Dataset, String> {
     conn.execute("DELETE FROM user_collections WHERE id=?1", params![id])
         .map_err(|e| e.to_string())?;
     build_dataset(&conn).map_err(|e| e.to_string())
+}
+
+/// The statuses a model can carry. "" clears it (no row).
+const PRINT_STATUSES: [&str; 2] = ["queued", "printed"];
+
+fn print_status_of(conn: &Connection, model_id: &str) -> String {
+    conn.query_row("SELECT status FROM print_status WHERE model_id=?1", params![model_id], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Store (or, for "", clear) a model's print status. Kept in its own table so it
+/// survives rescans, which delete and re-insert `models` rows. Rows are keyed by
+/// model id and deliberately kept when the model disappears (a share that comes
+/// back keeps its statuses); nothing prunes them yet.
+fn write_print_status(conn: &Connection, model_id: &str, status: &str) -> Result<(), String> {
+    if status.is_empty() {
+        conn.execute("DELETE FROM print_status WHERE model_id=?1", params![model_id])
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if !PRINT_STATUSES.contains(&status) {
+        return Err(format!("Unknown print status '{status}'"));
+    }
+    conn.execute(
+        "INSERT INTO print_status (model_id,status,updated) VALUES (?1,?2,datetime('now'))
+         ON CONFLICT(model_id) DO UPDATE SET status=?2, updated=datetime('now')",
+        params![model_id, status],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Set a model's print status ("" | "queued" | "printed"). Returns the rebuilt dataset.
+/// Synchronous, so Tauri runs it on the main thread, and it waits on the DB mutex
+/// like the collection commands do (a scan's lock hold can delay it).
+#[tauri::command]
+pub fn set_print_status(db: State<Db>, model_id: String, status: String) -> Result<Dataset, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    write_print_status(&conn, &model_id, &status)?;
+    build_dataset(&conn).map_err(|e| e.to_string())
+}
+
+// ── Project plates ───────────────────────────────────────────────────────────
+
+/// Shown for every plates failure except a file that is gone; the detail goes to stderr.
+const PLATES_READ_ERROR: &str = "Couldn't read this project's plates.";
+const PLATES_MISSING_ERROR: &str = "That file is no longer on disk.";
+
+// Why PLATES_READ: one project read at a time, process-wide. `write_scaled` truncates its
+// output in place, so two jobs writing the same `<key>_<n>.jpg` could leave a torn file
+// that a later cache hit would serve; and each job may hold up to one decompression
+// budget in memory, so serialising them keeps that at one job's worth. Never held while
+// the DB mutex is held, and the DB mutex is never taken while it is held.
+static PLATES_READ: Mutex<()> = Mutex::new(());
+
+type PlateReader<'a> = &'a dyn Fn(&Path) -> Result<plates::RawProject, plates::PlateError>;
+
+/// Size and mtime (nanoseconds since the epoch, at whatever resolution the filesystem
+/// reports) of a project file, the two inputs of its cache key and of the post-read
+/// freshness check. A file that cannot be stat'ed is an error, never a `(0, 0)` key that
+/// would collide. Filesystems with coarse mtimes (FAT 2 s, some network shares) can still
+/// hide a same-size rewrite inside their granularity; that is the platform's limit.
+fn plate_signature(path: &Path) -> Result<(u64, u128), plates::PlateError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            plates::PlateError::Missing
+        } else {
+            plates::PlateError::Other
+        }
+    })?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .ok_or(plates::PlateError::Other)?;
+    Ok((meta.len(), mtime))
+}
+
+/// Plates of a project file with their previews written to `cache_dir`, cached by
+/// (path, size, mtime) so a repeat visit never reopens the project file, which matters
+/// when the library is on a network share.
+///
+/// Only a clean success is cached: a read error writes nothing; a write error (cache
+/// dir, preview or index) returns the result with that plate's `thumb: None` and writes
+/// no index; a project that changed while it was read is returned with no previews and
+/// writes nothing. Previews that are simply undecodable or over a limit are a stable
+/// outcome and are cached as `thumb: None`. Previews and index go to a temp name and are
+/// renamed into place, the
+/// index last, so a reader never sees a half-written file. `printed` is always false
+/// here; the caller overlays it from the DB.
+fn cached_plates(path: &Path, cache_dir: &Path, reader: PlateReader) -> Result<PlatesResult, plates::PlateError> {
+    let _read = PLATES_READ.lock().unwrap_or_else(|p| p.into_inner());
+    let (size, mtime) = plate_signature(path)?;
+    let key = plate_cache_key(&path.to_string_lossy(), size, mtime);
+    let index = cache_dir.join(format!("{key}.json"));
+    // A hit needs every preview it names; a deleted thumbnail makes it a miss.
+    let hit = std::fs::read(&index)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PlatesResult>(&b).ok())
+        .filter(|r| r.plates.iter().all(|p| p.thumb.as_ref().map_or(true, |t| Path::new(t).is_file())));
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+
+    let raw = reader(path)?;
+    // A project that changed while it was read is returned with no previews and writes
+    // nothing (no JPEGs, no JSON): the key above names a stat that no longer holds, and
+    // the next open rereads under the new one.
+    let unchanged = plate_signature(path).ok() == Some((size, mtime));
+    let dir_ready = unchanged && std::fs::create_dir_all(cache_dir).is_ok();
+    let mut write_failed = !dir_ready;
+    let mut rows = Vec::with_capacity(raw.plates.len());
+    for rp in raw.plates {
+        let mut thumb = None;
+        if let Some(img) = rp
+            .png
+            .as_deref()
+            .filter(|_| dir_ready)
+            .and_then(|bytes| plates::decode_preview(bytes, &plates::PLATE_LIMITS))
+        {
+            let tmp = cache_dir.join(format!("{key}_{}.tmp.jpg", rp.index));
+            let out = cache_dir.join(format!("{key}_{}.jpg", rp.index));
+            let written = write_scaled(img, &tmp, plates::PLATE_LIMITS.thumb_px)
+                .and_then(|_| std::fs::rename(&tmp, &out).map_err(|e| e.to_string()));
+            match written {
+                Ok(()) => thumb = Some(out.to_string_lossy().to_string()),
+                Err(e) => {
+                    eprintln!("[plates] preview {} not cached: {e}", rp.index);
+                    let _ = std::fs::remove_file(&tmp);
+                    write_failed = true;
+                }
+            }
+        }
+        rows.push(Plate { index: rp.index, name: rp.name, thumb, printed: false });
+    }
+    let result = PlatesResult {
+        project: raw.project,
+        plates: rows,
+        truncated: raw.truncated,
+        previews_skipped: raw.previews_skipped,
+    };
+
+    if !write_failed {
+        let tmp = cache_dir.join(format!("{key}.tmp.json"));
+        let written = serde_json::to_vec(&result)
+            .map_err(|e| e.to_string())
+            .and_then(|json| std::fs::write(&tmp, json).map_err(|e| e.to_string()))
+            .and_then(|_| std::fs::rename(&tmp, &index).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            eprintln!("[plates] index not cached: {e}");
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(result)
+}
+
+fn printed_plates(conn: &Connection, path: &str) -> HashSet<u32> {
+    conn.prepare("SELECT plate FROM plate_status WHERE file_path=?1")
+        .and_then(|mut st| st.query_map(params![path], |r| r.get::<_, i64>(0)).map(|rows| rows.flatten().map(|n| n as u32).collect()))
+        .unwrap_or_default()
+}
+
+fn write_plate_printed(conn: &Connection, path: &str, plate: u32, printed: bool) -> Result<(), String> {
+    if printed {
+        conn.execute(
+            "INSERT OR IGNORE INTO plate_status (file_path,plate,printed_at) VALUES (?1,?2,datetime('now'))",
+            params![path, plate],
+        )
+    } else {
+        conn.execute("DELETE FROM plate_status WHERE file_path=?1 AND plate=?2", params![path, plate])
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The file must be one Trove indexed — plate commands never read or write state for
+/// an arbitrary path from the webview.
+fn require_indexed_file(conn: &Connection, path: &str) -> Result<(), String> {
+    let known: bool = conn
+        .query_row("SELECT 1 FROM files WHERE path=?1 LIMIT 1", params![path], |_| Ok(true))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    if !known {
+        return Err("That file isn't in the index.".into());
+    }
+    Ok(())
+}
+
+/// The blocking body of `get_plates`: index check, project read, printed overlay. The DB
+/// mutex is held in two short scopes, never while the project file is open, and never
+/// together with `PLATES_READ` (which `cached_plates` takes and releases inside).
+fn load_plates(db: &Db, cache_dir: &Path, path: &str, reader: PlateReader) -> Result<PlatesResult, String> {
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        require_indexed_file(&conn, path)?;
+    }
+    let mut result = cached_plates(Path::new(path), cache_dir, reader).map_err(|e| match e {
+        plates::PlateError::Missing => PLATES_MISSING_ERROR.to_string(),
+        plates::PlateError::Other => PLATES_READ_ERROR.to_string(),
+    })?;
+    {
+        // Ticks are snapshotted here, after the archive read: a tick written while the read
+        // ran is included, one written after this point is not. The frontend overlays
+        // writes newer than the request (U6 store), so a late result never undoes them.
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let printed = printed_plates(&conn, path);
+        for p in &mut result.plates {
+            p.printed = printed.contains(&p.index);
+        }
+    }
+    Ok(result)
+}
+
+/// The build plates of an indexed slicer project (.3mf), each with its preview and
+/// whether the user ticked it off as printed. `project: false` for a file that isn't a
+/// slicer project. Reads the project once, then serves from the cache.
+// Why async + spawn_blocking: Tauri v2 runs a synchronous command on the main thread, and
+// unzipping a large project there froze the window (the 2026-12-09 report). The command is
+// async so it returns at once, and all the file work runs on the blocking pool.
+#[tauri::command]
+pub async fn get_plates(app: tauri::AppHandle, path: String) -> Result<PlatesResult, String> {
+    let job = tauri::async_runtime::spawn_blocking(move || {
+        let cache = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| {
+                eprintln!("get_plates: no cache dir: {e}");
+                PLATES_READ_ERROR.to_string()
+            })?
+            .join("plates");
+        let db = app.state::<Db>();
+        load_plates(&db, &cache, &path, &plates::read_3mf_plates)
+    });
+    match job.await {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("get_plates join error: {e}");
+            Err(PLATES_READ_ERROR.to_string())
+        }
+    }
+}
+
+/// What `set_plate_printed` accepts: a 1-based plate of an indexed `.3mf` file. It does
+/// not open the archive to check that the plate exists (that would be archive I/O on the
+/// DB-guarded path, and a project can be edited between the read and the tick), so an
+/// in-range but absent plate number is stored harmlessly and never shown.
+fn check_plate_write(conn: &Connection, path: &str, plate: u32) -> Result<(), String> {
+    if plate == 0 {
+        return Err("Plates are numbered from 1.".into());
+    }
+    require_indexed_file(conn, path)?;
+    if !path.to_ascii_lowercase().ends_with(".3mf") {
+        return Err("That file isn't a 3MF project.".into());
+    }
+    Ok(())
+}
+
+/// Tick a plate of a project file off as printed (or untick it).
+#[tauri::command]
+pub fn set_plate_printed(db: State<Db>, path: String, plate: u32, printed: bool) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    check_plate_write(&conn, &path, plate)?;
+    write_plate_printed(&conn, &path, plate, printed)
 }
 
 #[tauri::command]
@@ -3009,6 +3308,168 @@ mod tests {
     }
 
     #[test]
+    fn print_status_persists_across_rescan() {
+        let root = std::env::temp_dir().join(format!("trove_ps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        touch(&root.join("Studio Voxel/Low Poly Fox/fox.stl"), 2048);
+        touch(&root.join("Studio Voxel/Dice Set/d20.stl"), 1024);
+
+        let mut conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        persist_scan(&mut conn, "lib", &root).unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        assert!(ds.models.iter().all(|m| m.print_status.is_empty()), "no status by default");
+        let fox_id = ds.models.iter().find(|m| m.name == "Low Poly Fox").unwrap().id.clone();
+
+        write_print_status(&conn, &fox_id, "queued").unwrap();
+        write_print_status(&conn, &fox_id, "printed").unwrap(); // overwrite, not a second row
+        assert_eq!(
+            write_print_status(&conn, &fox_id, "bogus"),
+            Err("Unknown print status 'bogus'".to_string()),
+            "unknown status is refused with the exact message"
+        );
+
+        // Rewrite sentinel: `persist_scan` deletes and re-inserts every model row,
+        // so a planted name must be gone afterwards. This proves the rescan below
+        // really rewrote the row before we check the status survived it.
+        conn.execute("UPDATE models SET name='__stale__' WHERE id=?1", params![fox_id]).unwrap();
+        persist_scan(&mut conn, "lib", &root).unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        assert!(ds.models.iter().all(|m| m.name != "__stale__"), "the rescan must have rewritten the model row");
+        let status = |name: &str| ds.models.iter().find(|m| m.name == name).unwrap().print_status.clone();
+        assert_eq!(status("Low Poly Fox"), "printed");
+        assert_eq!(status("Dice Set"), "");
+        // The hydrated detail record agrees with the slim grid record.
+        assert_eq!(build_model_full(&conn, &fox_id).unwrap().unwrap().print_status, "printed");
+
+        write_print_status(&conn, &fox_id, "").unwrap();
+        assert_eq!(print_status_of(&conn, &fox_id), "", "empty status clears the row");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM print_status", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn print_status_row_stays_when_model_disappears() {
+        let root = std::env::temp_dir().join(format!("trove_ps_gone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        for (id, name) in [("m_gone", "Gone"), ("m_kept", "Kept")] {
+            conn.execute(
+                "INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib',?2,?2)",
+                params![id, name],
+            )
+            .unwrap();
+        }
+        write_print_status(&conn, "m_gone", "queued").unwrap();
+
+        // The live deletion reconcile, with a `seen` set that no longer has "m_gone".
+        let seen: HashSet<String> = ["m_kept".to_string()].into_iter().collect();
+        assert_eq!(reconcile_removed(&conn, "lib", &seen), 1);
+
+        let models: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE id='m_gone'", [], |r| r.get(0)).unwrap();
+        assert_eq!(models, 0, "the vanished model row is removed");
+        let kept: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE id='m_kept'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the seen model row stays");
+
+        // Orphan policy: the status row is kept (a share that comes back keeps its statuses).
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM print_status", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "the print_status row is kept for a vanished model");
+        assert_eq!(print_status_of(&conn, "m_gone"), "queued");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn print_status_serde_contract() {
+        let root = std::env::temp_dir().join(format!("trove_ps_serde_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        touch(&root.join("Studio Voxel/Low Poly Fox/fox.stl"), 2048);
+
+        let mut conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        persist_scan(&mut conn, "lib", &root).unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        let m = ds.models.iter().find(|m| m.name == "Low Poly Fox").unwrap();
+        assert_eq!(m.print_status, "");
+
+        // Serialised key is camelCase and present even when empty.
+        let mut v = serde_json::to_value(m).unwrap();
+        assert_eq!(v["printStatus"], serde_json::json!(""));
+        assert!(v.get("print_status").is_none(), "no snake_case key");
+
+        // A payload without the field (older frontend/cache) deserialises to "".
+        v.as_object_mut().unwrap().remove("printStatus");
+        let back: crate::model::Model = serde_json::from_value(v).unwrap();
+        assert_eq!(back.print_status, "");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_db_upgrades_in_place_twice() {
+        let root = std::env::temp_dir().join(format!("trove_legacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dbp = root.join("legacy.db");
+
+        // Recreate the base schema: open once, then drop the table this change adds
+        // (IF EXISTS keeps setup from failing; the assertions below are what go red).
+        {
+            let conn = crate::db::open(&dbp).unwrap();
+            conn.execute_batch("DROP TABLE IF EXISTS print_status; DROP TABLE IF EXISTS plate_status;").unwrap();
+            // Foreign keys are ON, so `models` needs its `libraries` parent.
+            conn.execute(
+                "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local','/legacy','idle','')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO models (id,library_id,name,folder) VALUES ('m_sentinel','lib','Sentinel','/legacy/Sentinel')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO user_collections (id,name) VALUES ('c_sentinel','Sentinel set')", []).unwrap();
+            conn.execute("INSERT INTO collection_members (collection_id,model_id) VALUES ('c_sentinel','m_sentinel')", []).unwrap();
+        }
+
+        // Upgrade in place, twice (the second open must be a no-op, not an error).
+        drop(crate::db::open(&dbp).unwrap());
+        let conn = crate::db::open(&dbp).unwrap();
+
+        let has_table = |name: &str| -> bool {
+            conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", params![name], |r| r.get::<_, i64>(0))
+                .unwrap() == 1
+        };
+        assert!(has_table("print_status"), "print_status is created on open");
+        assert!(has_table("plate_status"), "plate_status is created on open");
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM libraries WHERE id='lib'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM models WHERE id='m_sentinel' AND name='Sentinel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM user_collections WHERE id='c_sentinel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM collection_members WHERE collection_id='c_sentinel' AND model_id='m_sentinel'"), 1);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn scan_stream_emits_models_progressively() {
         let root = std::env::temp_dir().join(format!("trove_stream_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -3470,4 +3931,371 @@ mod tests {
         let _ = fs::remove_dir_all(&cache);
     }
 
+    // ── project plates (U7) ──────────────────────────────────────────────────
+
+    fn plate_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, 90])));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    // A minimal multi-plate slicer project, like Bambu Studio writes: a config naming
+    // plate 1, a 64x64 preview for plate 1 and a 600x300 one for plate 2. `pad` adds a
+    // stored entry of that many bytes (so the file size can be changed by one byte);
+    // `bad_third` adds a plate 3 whose preview is not an image.
+    fn write_plate_project(p: &Path, pad: usize, bad_third: bool) {
+        use std::io::Write;
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut zip = zip::ZipWriter::new(fs::File::create(p).unwrap());
+        let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let config = r#"<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <plate>
+    <metadata key="plater_id" value="1"/>
+    <metadata key="plater_name" value="01_hull &amp; keel"/>
+  </plate>
+</config>"#;
+        zip.start_file("Metadata/model_settings.config", opt).unwrap();
+        zip.write_all(config.as_bytes()).unwrap();
+        zip.start_file("Metadata/plate_1.png", opt).unwrap();
+        zip.write_all(&plate_png(64, 64)).unwrap();
+        zip.start_file("Metadata/plate_2.png", opt).unwrap();
+        zip.write_all(&plate_png(600, 300)).unwrap();
+        if bad_third {
+            zip.start_file("Metadata/plate_3.png", opt).unwrap();
+            zip.write_all(b"not a png").unwrap();
+        }
+        if pad > 0 {
+            zip.start_file("Metadata/pad.bin", opt).unwrap();
+            zip.write_all(&vec![7u8; pad]).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn plate_key_of(p: &Path) -> String {
+        let (size, mtime) = plate_signature(p).unwrap();
+        plate_cache_key(&p.to_string_lossy(), size, mtime)
+    }
+
+    fn set_mtime(p: &Path, t: std::time::SystemTime) {
+        fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    // Flip one byte of the project's padding entry (the file keeps its size and stays a
+    // valid archive), then set its mtime.
+    fn rewrite_same_size(p: &Path, mtime: std::time::SystemTime) {
+        let mut bytes = fs::read(p).unwrap();
+        let at = bytes.windows(16).position(|w| w.iter().all(|&b| b == 7)).expect("padding run");
+        bytes[at] = 8;
+        fs::write(p, &bytes).unwrap();
+        set_mtime(p, mtime);
+    }
+
+    fn bump_mtime(p: &Path) {
+        let m = fs::metadata(p).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(p).unwrap().set_modified(m + std::time::Duration::from_secs(3600)).unwrap();
+    }
+
+    // (path, size) of everything under `dir`, sorted.
+    fn listing(dir: &Path) -> Vec<(PathBuf, u64)> {
+        let mut v: Vec<(PathBuf, u64)> = WalkDir::new(dir)
+            .into_iter()
+            .flatten()
+            .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn cache_names(cache: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(cache)
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn plate_cache_key_is_hex_and_changes_with_size_or_mtime() {
+        for path in ["/lib/Boat/boat.3mf", "/lib/../x y/ünï cødé 船.3mf", "C:\\lib\\a b.3mf", ""] {
+            let k = plate_cache_key(path, 1234, 5678);
+            assert!(!k.is_empty() && k.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{path:?} → {k}");
+        }
+        let p = "/lib/Boat/boat.3mf";
+        let k = plate_cache_key(p, 1234, 5678);
+        assert_ne!(k, plate_cache_key(p, 1235, 5678), "size is part of the key");
+        assert_ne!(k, plate_cache_key(p, 1234, 5679), "mtime is part of the key");
+        assert_ne!(k, plate_cache_key("/lib/Boat/other.3mf", 1234, 5678), "path is part of the key");
+        assert_ne!(k, format!("{:x}", fnv1a(&format!("{p}|1234|5678"))), "the format tag keeps it apart from the untagged hash");
+    }
+
+    #[test]
+    fn project_plates_are_read_cached_and_ticked_off() {
+        let root = std::env::temp_dir().join(format!("trove_plates_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib = root.join("lib");
+        let cache = root.join("cache");
+        let project = lib.join("Boat/boat.3mf");
+        write_plate_project(&project, 0, false);
+
+        let calls = Cell::new(0usize);
+        let reader = |p: &Path| {
+            calls.set(calls.get() + 1);
+            plates::read_3mf_plates(p)
+        };
+        // Every call must leave the library folder exactly as it was.
+        let call = |p: &Path| {
+            let before = listing(&lib);
+            let r = cached_plates(p, &cache, &reader);
+            assert_eq!(before, listing(&lib), "the library is never written to");
+            r
+        };
+
+        // First read: names from the config, previews as JPEG files in the cache dir.
+        let first = call(&project).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(first.project && !first.truncated && !first.previews_skipped);
+        assert_eq!(first.plates.len(), 2);
+        assert_eq!((first.plates[0].index, first.plates[0].name.as_str()), (1, "01_hull & keel"));
+        assert_eq!((first.plates[1].index, first.plates[1].name.as_str()), (2, ""));
+        let key = plate_key_of(&project);
+        for p in &first.plates {
+            let thumb = PathBuf::from(p.thumb.as_ref().expect("thumb"));
+            assert_eq!(thumb, cache.join(format!("{key}_{}.jpg", p.index)));
+            assert!(thumb.is_file() && !p.printed);
+        }
+        assert_eq!(image::image_dimensions(first.plates[0].thumb.as_ref().unwrap()).unwrap(), (64, 64));
+        let (w, h) = image::image_dimensions(first.plates[1].thumb.as_ref().unwrap()).unwrap();
+        assert_eq!((w, h), (512, 256), "the 600x300 preview is downscaled to 512 px");
+        assert!(cache_names(&cache).iter().all(|n| !n.contains(".tmp.")), "no temp file left: {:?}", cache_names(&cache));
+        assert!(cache.join(format!("{key}.json")).is_file());
+
+        // Second read is a cache hit: the project is intact and the reader is not called.
+        assert_eq!(call(&project).unwrap(), first);
+        assert_eq!(calls.get(), 1, "second read is served from the cache");
+
+        // A changed size misses; so does a changed mtime at the same size.
+        write_plate_project(&project, 1, false);
+        call(&project).unwrap();
+        assert_eq!(calls.get(), 2, "size change misses");
+        let key_before = plate_key_of(&project);
+        bump_mtime(&project);
+        assert_ne!(key_before, plate_key_of(&project));
+        call(&project).unwrap();
+        assert_eq!(calls.get(), 3, "mtime change at the same size misses");
+
+        // A file that isn't a slicer project is an error and caches nothing.
+        let plain = lib.join("Boat/plain.3mf");
+        touch(&plain, 64);
+        assert_eq!(call(&plain), Err(plates::PlateError::Other));
+        assert_eq!(calls.get(), 4);
+        assert!(!cache.join(format!("{}.json", plate_key_of(&plain))).exists());
+
+        // A file that is gone is `Missing`, found by the stat (no `(0,0)` key, no reader call).
+        let gone = lib.join("Boat/gone.3mf");
+        assert_eq!(call(&gone), Err(plates::PlateError::Missing));
+        assert_eq!(calls.get(), 4, "a missing file never reaches the reader");
+
+        // The command body: index check, error strings, printed overlay.
+        let conn = crate::db::open(&root.join("test.db")).unwrap();
+        conn.execute("INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local','/x','idle','')", []).unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES ('m1','lib','Boat','/x/Boat')", []).unwrap();
+        let path = project.to_string_lossy().to_string();
+        for p in [&project, &plain, &gone] {
+            conn.execute(
+                "INSERT INTO files (model_id,name,type,path) VALUES ('m1','f','3mf',?1)",
+                params![p.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+        assert!(require_indexed_file(&conn, &path).is_ok());
+        assert_eq!(require_indexed_file(&conn, "/elsewhere/boat.3mf"), Err("That file isn't in the index.".to_string()));
+        let db = Db(Mutex::new(conn));
+        assert_eq!(
+            load_plates(&db, &cache, "/elsewhere/boat.3mf", &reader).unwrap_err(),
+            "That file isn't in the index."
+        );
+        assert_eq!(
+            load_plates(&db, &cache, &gone.to_string_lossy(), &reader).unwrap_err(),
+            "That file is no longer on disk."
+        );
+        assert_eq!(
+            load_plates(&db, &cache, &plain.to_string_lossy(), &reader).unwrap_err(),
+            "Couldn't read this project's plates."
+        );
+
+        // Ticking plates off persists per (file, plate), is idempotent and can be undone.
+        {
+            let conn = db.0.lock().unwrap();
+            write_plate_printed(&conn, &path, 2, true).unwrap();
+            write_plate_printed(&conn, &path, 2, true).unwrap();
+            assert_eq!(printed_plates(&conn, &path), HashSet::from([2]));
+            assert!(printed_plates(&conn, "/elsewhere/boat.3mf").is_empty());
+        }
+        let loaded = load_plates(&db, &cache, &path, &reader).unwrap();
+        assert_eq!(loaded.plates.iter().map(|p| p.printed).collect::<Vec<_>>(), vec![false, true]);
+        let cached_again = cached_plates(&project, &cache, &reader).unwrap();
+        assert!(cached_again.plates.iter().all(|p| !p.printed), "the cache never stores the tick");
+        {
+            let conn = db.0.lock().unwrap();
+            write_plate_printed(&conn, &path, 2, false).unwrap();
+            assert!(printed_plates(&conn, &path).is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plate_cache_never_stores_a_failed_or_stale_write() {
+        let root = std::env::temp_dir().join(format!("trove_plates_w_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib = root.join("lib");
+        let cache = root.join("cache");
+        let calls = Cell::new(0usize);
+        let reader = |p: &Path| {
+            calls.set(calls.get() + 1);
+            plates::read_3mf_plates(p)
+        };
+        let json_of = |p: &Path| cache.join(format!("{}.json", plate_key_of(p)));
+        let no_temp = || assert!(cache_names(&cache).iter().all(|n| !n.contains(".tmp.")), "{:?}", cache_names(&cache));
+
+        // (a) A write error: the first preview's final path is a non-empty directory, so
+        // the rename fails. The result still comes back, that plate without a thumb.
+        let a = lib.join("a/a.3mf");
+        write_plate_project(&a, 0, false);
+        let blocker = cache.join(format!("{}_1.jpg", plate_key_of(&a)));
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("keep"), b"x").unwrap();
+        let r = cached_plates(&a, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(r.plates[0].thumb.is_none(), "the plate whose write failed has no thumb");
+        assert!(r.plates[1].thumb.as_ref().is_some_and(|t| Path::new(t).is_file()));
+        assert!(!json_of(&a).exists(), "a write error is never cached");
+        no_temp();
+        cached_plates(&a, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), 2, "not cached, so the next call reads again");
+        // Once the obstacle is gone the same project caches normally.
+        fs::remove_dir_all(&blocker).unwrap();
+        let ok = cached_plates(&a, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), 3);
+        assert!(ok.plates.iter().all(|p| p.thumb.is_some()) && json_of(&a).is_file());
+        assert_eq!(cached_plates(&a, &cache, &reader).unwrap(), ok);
+        assert_eq!(calls.get(), 3);
+        no_temp();
+
+        // (b) The project changes while it is read (size, then mtime only): the result is
+        // returned with no previews, and nothing at all is written under the old key.
+        let b = lib.join("b/b.3mf");
+        write_plate_project(&b, 0, false);
+        let key_b = plate_key_of(&b);
+        let keyed = |key: &str| cache_names(&cache).into_iter().filter(|n| n.starts_with(key)).collect::<Vec<_>>();
+        let grow = |p: &Path| {
+            calls.set(calls.get() + 1);
+            let r = plates::read_3mf_plates(p);
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).open(p).unwrap().write_all(b"\0").unwrap();
+            r
+        };
+        let changed = cached_plates(&b, &cache, &grow).unwrap();
+        assert!(changed.project && changed.plates.len() == 2);
+        assert!(changed.plates.iter().all(|p| p.thumb.is_none()), "changed mid-read: no previews");
+        assert!(keyed(&key_b).is_empty(), "size changed mid-read: nothing written: {:?}", keyed(&key_b));
+        let before = calls.get();
+        let _ = cached_plates(&b, &cache, &reader);
+        assert_eq!(calls.get(), before + 1);
+        let b2 = lib.join("b2/b2.3mf");
+        write_plate_project(&b2, 0, false);
+        let key_b2 = plate_key_of(&b2);
+        let touch_later = |p: &Path| {
+            calls.set(calls.get() + 1);
+            let r = plates::read_3mf_plates(p);
+            bump_mtime(p);
+            r
+        };
+        let touched = cached_plates(&b2, &cache, &touch_later).unwrap();
+        assert!(touched.project && touched.plates.iter().all(|p| p.thumb.is_none()));
+        assert!(keyed(&key_b2).is_empty(), "mtime changed mid-read: nothing written: {:?}", keyed(&key_b2));
+        no_temp();
+
+        // (b') Same size, same wall-clock second, different subsecond mtime: still a change,
+        // both mid-read and between two calls.
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let e = lib.join("e/e.3mf");
+        write_plate_project(&e, 16, false);
+        set_mtime(&e, t0 + std::time::Duration::from_millis(100));
+        let key_e = plate_key_of(&e);
+        let rewrite_mid_read = |p: &Path| {
+            calls.set(calls.get() + 1);
+            let r = plates::read_3mf_plates(p);
+            rewrite_same_size(p, t0 + std::time::Duration::from_millis(900));
+            r
+        };
+        let size_before = fs::metadata(&e).unwrap().len();
+        let r = cached_plates(&e, &cache, &rewrite_mid_read).unwrap();
+        assert_eq!(fs::metadata(&e).unwrap().len(), size_before, "the rewrite kept the size");
+        assert_ne!(plate_key_of(&e), key_e, "a subsecond mtime change changes the key");
+        assert!(r.plates.iter().all(|p| p.thumb.is_none()));
+        assert!(keyed(&key_e).is_empty(), "same-size same-second rewrite mid-read: nothing written");
+        let f = lib.join("f/f.3mf");
+        write_plate_project(&f, 16, false);
+        set_mtime(&f, t0 + std::time::Duration::from_millis(100));
+        cached_plates(&f, &cache, &reader).unwrap();
+        let n = calls.get();
+        cached_plates(&f, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), n, "unchanged file is a hit");
+        rewrite_same_size(&f, t0 + std::time::Duration::from_millis(900));
+        cached_plates(&f, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), n + 1, "same-size same-second rewrite is not served from the cache");
+        no_temp();
+
+        // (c) A cached success whose thumbnail was deleted is a miss, and is rewritten.
+        let c = lib.join("c/c.3mf");
+        write_plate_project(&c, 0, false);
+        let first = cached_plates(&c, &cache, &reader).unwrap();
+        let n = calls.get();
+        let second_thumb = PathBuf::from(first.plates[1].thumb.clone().unwrap());
+        fs::remove_file(&second_thumb).unwrap();
+        let again = cached_plates(&c, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), n + 1, "a missing thumbnail makes the hit a miss");
+        assert!(second_thumb.is_file() && again.plates[1].thumb.is_some());
+        cached_plates(&c, &cache, &reader).unwrap();
+        assert_eq!(calls.get(), n + 1, "and the rewrite caches again");
+
+        // (d) A preview that is not an image is a stable outcome: `thumb: None`, cached.
+        let d = lib.join("d/d.3mf");
+        write_plate_project(&d, 0, true);
+        let n = calls.get();
+        let r = cached_plates(&d, &cache, &reader).unwrap();
+        assert_eq!(r.plates.len(), 3);
+        assert!(r.plates[0].thumb.is_some() && r.plates[1].thumb.is_some() && r.plates[2].thumb.is_none());
+        assert!(json_of(&d).is_file());
+        assert_eq!(cached_plates(&d, &cache, &reader).unwrap(), r);
+        assert_eq!(calls.get(), n + 1, "undecodable preview is cached, not re-read");
+        no_temp();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plate_writes_validate_their_input() {
+        let root = std::env::temp_dir().join(format!("trove_plate_in_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let conn = crate::db::open(&root.join("t.db")).unwrap();
+        conn.execute("INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local','/x','idle','')", []).unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES ('m1','lib','Boat','/x/Boat')", []).unwrap();
+        for p in ["/x/Boat/boat.3mf", "/x/Boat/UPPER.3MF", "/x/Boat/boat.stl", "/x/Boat/boat.3mf.txt"] {
+            conn.execute("INSERT INTO files (model_id,name,type,path) VALUES ('m1','f','x',?1)", params![p]).unwrap();
+        }
+        assert_eq!(check_plate_write(&conn, "/x/Boat/boat.3mf", 1), Ok(()));
+        assert_eq!(check_plate_write(&conn, "/x/Boat/UPPER.3MF", 3), Ok(()), "extension check ignores case");
+        assert_eq!(check_plate_write(&conn, "/x/Boat/boat.3mf", 0), Err("Plates are numbered from 1.".to_string()));
+        for p in ["/x/Boat/boat.stl", "/x/Boat/boat.3mf.txt"] {
+            assert_eq!(check_plate_write(&conn, p, 1), Err("That file isn't a 3MF project.".to_string()), "{p}");
+        }
+        assert_eq!(check_plate_write(&conn, "/x/Boat/other.3mf", 1), Err("That file isn't in the index.".to_string()));
+        drop(conn);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

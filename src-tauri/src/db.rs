@@ -96,6 +96,24 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(collection_id, model_id)
         );
 
+        -- Per-model print status set by the user ('queued' | 'printed'; no row =
+        -- none). Deliberately NOT a column on `models` and NOT cascading: a
+        -- rescan deletes and re-inserts model rows, and the status must survive
+        -- that the same way collection membership does.
+        CREATE TABLE IF NOT EXISTS print_status (
+            model_id TEXT PRIMARY KEY, status TEXT NOT NULL, updated TEXT NOT NULL DEFAULT ''
+        );
+
+        -- Plates of a multi-plate slicer project (.3mf) the user ticked off as
+        -- printed. Keyed by the project file's absolute path + 1-based plate
+        -- index (not by model id: a model can hold several projects); a row means
+        -- printed. No FK, so it survives rescans like print_status, and a renamed
+        -- or moved project starts over.
+        CREATE TABLE IF NOT EXISTS plate_status (
+            file_path TEXT NOT NULL, plate INTEGER NOT NULL, printed_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(file_path, plate)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_models_library ON models(library_id);
         CREATE INDEX IF NOT EXISTS idx_files_model    ON files(model_id);
         CREATE INDEX IF NOT EXISTS idx_tags_model     ON tags(model_id);

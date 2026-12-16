@@ -4,7 +4,7 @@
 
 import type {
   Creator, Collection, Model, ModelFile, Part, SavedSearch,
-  Dataset, FileType, GeometryKey,
+  Dataset, FileType, GeometryKey, Plate, PlatesResult,
 } from "./types";
 
 const CREATORS: Creator[] = [
@@ -33,14 +33,14 @@ const MODELS_RAW: RawModel[] = [
     files: [f("helix_vase.3mf", "3mf", 4.2e6), f("helix_vase.stl", "stl", 8.1e6)],
     license: "CC-BY 4.0", source: "Printables", sourceUrl: "printables.com/model/helix-vase",
     volume: 142, filament: 48, printTime: "5h 12m", supports: false, layerHeight: 0.2, nozzle: 0.4,
-    added: "2026-05-28", makes: 23, liked: true,
+    added: "2026-05-28", makes: 23, liked: true, printStatus: "queued",
     desc: "A single-wall spiralized vase with a gentle helical twist. Prints support-free in vase mode." },
   { id: "m2", name: "Parametric Cable Tray", creator: "hearth", collection: "desk", geometry: "box", color: "#cf9248",
     tags: ["functional", "support-free", "desk", "PETG"],
     files: [f("cable_tray.3mf", "3mf", 2.1e6), f("cable_tray.step", "step", 1.4e6)],
     license: "CC-BY-SA", source: "Local", sourceUrl: "",
     volume: 96, filament: 31, printTime: "3h 02m", supports: false, layerHeight: 0.24, nozzle: 0.4,
-    added: "2026-05-27", makes: 11, liked: false,
+    added: "2026-05-27", makes: 11, liked: false, printStatus: "printed",
     desc: "Snap-mount tray that clips under a desk to hide cables. Editable STEP source included." },
   { id: "m3", name: "Articulated Koi Fish", creator: "greeble", collection: "articulated", geometry: "flexi", color: "#e0703a",
     tags: ["articulated", "print-in-place", "fidget", "support-free", "toy"],
@@ -175,3 +175,70 @@ export const MOCK_DATASET: Dataset = {
     filament: MODELS.reduce((n, m) => n + (m.filament ?? 0), 0),
   },
 };
+
+/* ── Dev-only mock plates (browser mode; the Tauri build reads real projects) ── */
+
+// A tiny inline preview so the mock shows both a preview and a placeholder row.
+const plateThumb = (fill: string) =>
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="${fill}"/></svg>`
+  );
+
+const PLATES_3: Plate[] = [
+  { index: 1, name: "Base", thumb: plateThumb("#d98a4a"), printed: false },
+  { index: 2, name: "", printed: false },
+  { index: 3, name: "Lid", printed: false },
+];
+
+/** Keyed by the mock 3MF file name (mock files carry no path). */
+export const MOCK_PLATES: Record<string, PlatesResult> = {
+  "helix_vase.3mf": { project: true, plates: PLATES_3, truncated: false, previewsSkipped: false },
+  "cable_tray.3mf": {
+    project: true,
+    plates: [{ index: 1, name: "Tray", thumb: plateThumb("#cf9248"), printed: false }],
+    truncated: false,
+    previewsSkipped: false,
+  },
+  "pen_pot.3mf": { project: true, plates: [], truncated: false, previewsSkipped: false },
+  "bracket.3mf": { project: false, plates: [], truncated: false, previewsSkipped: false },
+};
+
+const flakyStarts = new Map<string, number>();
+
+// Browser-session ticks (`name#plate` → printed) so a toggled plate stays toggled when
+// the project's plates are loaded again; the fixtures above are never edited.
+const mockTicks = new Map<string, boolean>();
+const mockTickKey = (name: string, plate: number) => `${name.toLowerCase()}#${plate}`;
+
+/** Mock of `set_plate_printed` (browser mode only). */
+export function mockSetPlatePrinted(name: string, plate: number, printed: boolean): void {
+  mockTicks.set(mockTickKey(name, plate), printed);
+}
+
+/** Mock of `get_plates`. In dev builds `?plates=slow|fail|flaky|truncated` forces the
+    slow, error, briefly failing and truncated states so they can be seen in the browser. */
+export async function mockPlates(name: string): Promise<PlatesResult> {
+  const hook =
+    import.meta.env.DEV && typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("plates")
+      : null;
+  if (hook === "slow") await new Promise((r) => setTimeout(r, 8000));
+  if (hook === "fail") throw "Couldn't read this project's plates.";
+  if (hook === "flaky") {
+    // Fail both StrictMode mount calls so Retry can be exercised.
+    const key = name.toLowerCase();
+    const start = flakyStarts.get(key) ?? Date.now();
+    flakyStarts.set(key, start);
+    if (Date.now() - start < 1000) throw "Couldn't read this project's plates.";
+  }
+  const base: PlatesResult =
+    hook === "truncated"
+      ? { project: true, plates: PLATES_3, truncated: true, previewsSkipped: true }
+      : MOCK_PLATES[name.toLowerCase()] ?? { project: false, plates: [], truncated: false, previewsSkipped: false };
+  // Copies carrying the session's ticks, so the fixtures themselves are never edited.
+  return {
+    ...base,
+    plates: base.plates.map((p) => ({ ...p, printed: mockTicks.get(mockTickKey(name, p.index)) ?? p.printed })),
+  };
+}

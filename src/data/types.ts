@@ -44,6 +44,9 @@ export interface Collection {
   members?: string[];
 }
 
+/** User-set print status; an empty string means none. */
+export type PrintStatus = "" | "queued" | "printed";
+
 export interface Model {
   id: string;
   name: string;
@@ -96,6 +99,30 @@ export interface Model {
   partsCount?: number;
   /** True for real on-disk models — show the cached thumbnail, not a mock shape. */
   real?: boolean;
+  /** Absent or empty means no user-set print status. */
+  printStatus?: PrintStatus;
+}
+
+/** One build plate of a slicer project (.3mf). */
+export interface Plate {
+  /** 1-based plate number, as the slicer shows it. */
+  index: number;
+  /** Plate name from the project; "" when it has none. */
+  name: string;
+  /** Cached preview image (raw cache path from Rust; asset URL once the store resolves it). */
+  thumb?: string;
+  printed: boolean;
+}
+
+/** What `get_plates` returns for one file (mirrored by `PlatesResult` in model.rs). */
+export interface PlatesResult {
+  /** True iff the file is a slicer project (it has plate metadata or plate previews). */
+  project: boolean;
+  plates: Plate[];
+  /** More plates exist than were returned. */
+  truncated: boolean;
+  /** Some previews were left unread to keep the read quick. */
+  previewsSkipped: boolean;
 }
 
 /* ── Quick Find launcher results (from the Rust quick_search command) ── */
@@ -187,6 +214,8 @@ export interface Filters {
   types: string[];
   licenses: string[];
   supportFree: boolean;
+  /** Selected print statuses use any-of semantics; empty means no filter. */
+  status: PrintStatus[];
   sort: "newest" | "popular" | "name" | "quick";
 }
 
@@ -195,6 +224,7 @@ export const DEFAULT_FILTERS: Filters = {
   types: [],
   licenses: [],
   supportFree: false,
+  status: [],
   sort: "newest",
 };
 
