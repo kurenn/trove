@@ -4,7 +4,7 @@
 
 import type {
   Creator, Collection, Model, ModelFile, Part, SavedSearch,
-  Dataset, FileType, GeometryKey, Plate, PlatesResult,
+  Dataset, FileType, GeometryKey, Plate, PlatesResult, SlicerStatus, ProgramChoice,
 } from "./types";
 
 const CREATORS: Creator[] = [
@@ -165,8 +165,153 @@ const SAVED_SEARCHES: SavedSearch[] = [
   { id: "s3", name: "Editable STEP source", q: "step", tags: [], note: "" },
 ];
 
+type Probe = { found: boolean; reason: string | null };
+type MockState = {
+  slicerApp: string;
+  probe: Record<string, Probe>;
+  programs: Record<string, ProgramChoice | null>;
+  pickResults: Record<string, ProgramChoice | null | "cancel">;
+  delay: number;
+  fail: string | null;
+  launchFail: boolean;
+  noProject: boolean;
+  noSliceable: boolean;
+  calls: Record<string, number>;
+};
+type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: ReadonlyDeep<T[K]> } : T;
+
+let initialParams: URLSearchParams | undefined;
+let handoffState: MockState | undefined;
+let defer = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function choices(value: string | null, saved: boolean): Record<string, ProgramChoice> {
+  const result: Record<string, ProgramChoice> = {};
+  for (const entry of (value ?? "").split(";")) {
+    const fields = entry.split(":");
+    if (fields.length < (saved ? 4 : 3)) continue;
+    const role = fields.shift()!;
+    const name = fields.shift()!;
+    const found = !saved || fields.pop() !== "0";
+    const path = fields.join(":");
+    if (!role || !name || !path) continue;
+    result[role] = { role, name, path, found, reason: found ? null : `${name} isn't where it was when you chose it. Choose it again in Settings → Libraries.` };
+  }
+  return result;
+}
+
+function seedFrom(params: URLSearchParams): MockState {
+  const slicer = params.get("slicer");
+  const missing = slicer === "missing";
+  const unavailable = slicer === "unavailable";
+  const orcaReason = missing
+    ? "OrcaSlicer wasn't found in the usual install locations. Choose another slicer in Settings → Libraries."
+    : unavailable ? "OrcaSlicer couldn't be checked right now." : null;
+  const picked = choices(params.get("pickResult"), false);
+  const pickResults: MockState["pickResults"] = { ...picked };
+  if (params.get("pick") === "cancel") {
+    for (const role of Object.keys(picked)) pickResults[role] = "cancel";
+  }
+  const delay = Number(params.get("mockDelay"));
+  return {
+    slicerApp: missing || unavailable ? "orca" : slicer || "bambu",
+    probe: { bambu: { found: true, reason: null }, orca: { found: !orcaReason, reason: orcaReason } },
+    programs: choices(params.get("programs"), true), pickResults,
+    delay: Number.isFinite(delay) && delay > 0 ? delay : 0,
+    fail: params.get("mockFail"), launchFail: params.get("launch") === "fail",
+    noProject: params.get("nomodelproject") === "1", noSliceable: params.get("nosliceable") === "1", calls: {},
+  };
+}
+
+function state(): MockState {
+  if (!handoffState) {
+    initialParams = new URLSearchParams(import.meta.env.DEV && typeof window !== "undefined" ? window.location.search : "");
+    handoffState = seedFrom(initialParams);
+    exposeMock();
+  }
+  return handoffState;
+}
+
+function exposeMock(): void {
+  if (import.meta.env.DEV && typeof window !== "undefined") {
+    (window as Window & { __troveMock?: { state: typeof mockState } }).__troveMock = { state: mockState };
+  }
+}
+/** A detached, read-only snapshot for development inspection. */
+export function mockState(): ReadonlyDeep<MockState> {
+  return JSON.parse(JSON.stringify(state())) as ReadonlyDeep<MockState>;
+}
+/** Test-only control over a seeded failure, including retry behavior. */
+export function mockSetFailure(fail: string | null): void { state().fail = fail; }
+function invoked(api: string): MockState {
+  const s = state(); s.calls[api] = (s.calls[api] ?? 0) + 1; return s;
+}
+
+/** Test seam: inject a seed without requiring a DOM. */
+export function mockSeedFrom(params: URLSearchParams): void {
+  initialParams = new URLSearchParams(params);
+  handoffState = seedFrom(initialParams);
+  exposeMock();
+}
+export function mockReset(): void { handoffState = seedFrom(initialParams ?? new URLSearchParams()); }
+export function mockSetDefer(fn?: (ms: number) => Promise<void>): void {
+  defer = fn ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+}
+async function waitFor(s: MockState, api: string): Promise<void> {
+  if (s.delay) await defer(s.delay);
+  if (s.fail === api) throw `Mock failure: ${api}`;
+}
+async function status(s: MockState): Promise<SlicerStatus> {
+  const { SLICERS, slicerId } = await import("./dataset");
+  const app = slicerId(s.slicerApp);
+  const entry = SLICERS.find((item) => item.id === app)!;
+  if (entry.programRole) {
+    const choice = s.programs[entry.programRole];
+    return choice
+      ? { app, name: choice.name, found: choice.found, reason: choice.reason }
+      : { app, name: "your slicer", found: false, reason: "No slicer program is chosen. Pick one in Settings → Libraries." };
+  }
+  return { app, name: entry.label, ...(s.probe[app] ?? { found: true, reason: null }) };
+}
+export async function mockSlicerStatus(): Promise<SlicerStatus> {
+  const s = invoked("slicerStatus"); const result = status({ ...s, programs: { ...s.programs } });
+  await waitFor(s, "slicerStatus"); return result;
+}
+export async function mockSetSlicer(id: string): Promise<SlicerStatus> {
+  const s = invoked("setSlicer"); await waitFor(s, "setSlicer");
+  const { SLICERS } = await import("./dataset");
+  if (!SLICERS.some((entry) => entry.id === id)) throw "Unknown slicer";
+  s.slicerApp = id; return status(s);
+}
+export async function mockProgramChoice(role: string): Promise<ProgramChoice | null> {
+  const s = invoked("programChoice"); const result = s.programs[role] ?? null;
+  await waitFor(s, "programChoice"); return result ? { ...result } : null;
+}
+export async function mockPickProgram(role: string): Promise<ProgramChoice | null> {
+  const s = invoked("pickProgram"); await waitFor(s, "pickProgram");
+  const choice = s.pickResults[role];
+  if (!choice || choice === "cancel") return null;
+  s.programs[role] = { ...choice }; s.pickResults[role] = null;
+  return { ...choice };
+}
+export async function mockClearProgram(role: string): Promise<void> {
+  const s = invoked("clearProgram"); await waitFor(s, "clearProgram"); s.programs[role] = null;
+}
+export async function mockOpen(name: string, app: string, api = "openInSlicer"): Promise<void> {
+  const s = invoked(api); await waitFor(s, api);
+  if (s.launchFail) throw `Couldn't open ${name} in ${app}.`;
+}
+/** R5 view-only overlay; the source fixture is never changed. */
+export function mockFixtureModel(model: Model): Model {
+  const s = state();
+  if (model.id !== "m4" || (!s.noProject && !s.noSliceable)) return model;
+  const keep = (file: ModelFile) => !(s.noProject && file.type.toLowerCase() === "3mf") &&
+    !(s.noSliceable && ["stl", "step", "stp", "obj"].includes(file.type.toLowerCase()));
+  return { ...model, files: model.files.filter(keep), extras: model.extras.filter(keep),
+    parts: model.parts.map((part) => ({ ...part, files: part.files.filter(keep) })) };
+}
+
 export const MOCK_DATASET: Dataset = {
-  CREATORS, COLLECTIONS, MODELS, ALL_TAGS, FILE_TYPES, LICENSES, SAVED_SEARCHES,
+  CREATORS, COLLECTIONS, MODELS: MODELS.map(mockFixtureModel), ALL_TAGS, FILE_TYPES, LICENSES, SAVED_SEARCHES,
   stats: {
     models: MODELS.length,
     files: MODELS.reduce((n, m) => n + m.files.length, 0),

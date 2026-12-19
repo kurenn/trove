@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary } from "./dataset";
+import { slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary } from "./dataset";
 import { useApp } from "../lib/store";
 import { MOCK_DATASET } from "./mock";
 import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
@@ -354,6 +354,90 @@ describe("librariesNeedingReindex", () => {
       library({ id: "mock" }), // mock/browser rows carry no flag at all
     ];
     expect(librariesNeedingReindex(libs).map((l) => l.id)).toEqual(["old"]);
+  });
+});
+
+describe("handoff file selection", () => {
+  const file = (name: string, type: string, path?: string) => ({ name, type, size: 1, path });
+  it("slicerFile: project first even when the part is sliceable", () => {
+    expect(slicerFile(model({ files: [file("dice.3mf", "3mf")] }), [file("part.stl", "stl")], false)?.name).toBe("dice.3mf");
+  });
+  it("slicerFile: first project by name among several", () => {
+    expect(slicerFile(model({ files: [file("z.3mf", "3mf"), file("a.3mf", "3mf")] }), [], false)?.name).toBe("a.3mf");
+  });
+  it("slicerFile: .gcode.3mf is not a project and never offered", () => {
+    const m = model({ files: [file("a.gcode.3mf", "3mf"), file("a.gcode", "gcode")] });
+    expect(slicerFile(m, [], false)).toBeNull();
+    expect(cadFile(m, m.files, false)).toBeNull();
+  });
+  it("slicerFile: part mesh preference stl > step > obj", () => {
+    const files = [file("a.obj", "obj"), file("a.step", "step"), file("a.stl", "stl")];
+    expect(slicerFile(model(), files, false)?.type).toBe("stl");
+    expect(slicerFile(model(), files.slice(0, 2), false)?.type).toBe("step");
+    expect(slicerFile(model(), [file("first.stp", "stp"), file("second.step", "step")], false)?.name).toBe("first.stp");
+  });
+  it("slicerFile: falls back to model files when the part has none", () => {
+    expect(slicerFile(model({ files: [file("a.obj", "obj")] }), [], false)?.name).toBe("a.obj");
+  });
+  it("slicerFile: skips pathless candidates under Tauri", () => {
+    const files = [file("without-path.stl", "stl"), file("with-path.stl", "stl", "/with-path.stl")];
+    expect(slicerFile(model({ files }), [], true)?.name).toBe("with-path.stl");
+    expect(slicerFile(model({ files: files.slice(0, 1) }), [], true)).toBeNull();
+    expect(slicerFile(model({ files }), [], false)?.name).toBe("without-path.stl");
+    expect(cadFile(model({ files }), [], true)?.name).toBe("with-path.stl");
+  });
+  it("cadFile: step > 3mf > stl > obj, part then model", () => {
+    const files = [file("model.step", "step"), file("model.3mf", "3mf")];
+    expect(cadFile(model({ files }), [file("part.step", "step")], false)?.name).toBe("part.step");
+    expect(cadFile(model({ files }), [file("part.obj", "obj")], false)?.name).toBe("part.obj");
+    expect(cadFile(model({ files }), [], false)?.name).toBe("model.step");
+    expect(cadFile(model({ files: files.slice(1) }), [], false)?.name).toBe("model.3mf");
+  });
+  it("slicerId: unknown → bambu", () => {
+    expect(slicerId("zzz")).toBe("bambu");
+    expect(slicerId("orca")).toBe("orca");
+  });
+  it("slicer prefers the selected part over competing model meshes", () => {
+    expect(slicerFile(model({ files: [file("model.obj", "obj")] }), [file("part.stl", "stl")], false)?.name).toBe("part.stl");
+    expect(slicerFile(model({ files: [file("model.stl", "stl")] }), [file("part.obj", "obj")], false)?.name).toBe("part.obj");
+  });
+  it("slicer considers projects only in model files", () => {
+    const part = [file("a-part.3mf", "3mf"), file("part.stl", "stl")];
+    expect(slicerFile(model({ files: [file("z-model.3mf", "3mf")] }), part, false)?.name).toBe("z-model.3mf");
+    expect(slicerFile(model({ files: [file("model.obj", "obj")] }), part, false)?.name).toBe("part.stl");
+  });
+  it("CAD chooses a project before competing STL and OBJ files", () => {
+    const files = [file("x.obj", "obj"), file("x.stl", "stl"), file("x.3mf", "3mf")];
+    expect(cadFile(model(), files, false)?.name).toBe("x.3mf");
+    expect(cadFile(model(), [file("x.3mf", "3mf"), file("x.step", "step")], false)?.name).toBe("x.step");
+    expect(cadFile(model(), [file("x.gcode.3mf", "3mf"), file("x.stl", "stl")], false)?.name).toBe("x.stl");
+  });
+  it("CAD chooses STL before OBJ", () => {
+    expect(cadFile(model(), [file("x.obj", "obj"), file("x.stl", "stl")], false)?.name).toBe("x.stl");
+    expect(cadFile(model(), [file("x.obj", "obj")], false)?.name).toBe("x.obj");
+  });
+  it("slicer skips a pathless model project", () => {
+    const files = [file("a.3mf", "3mf"), file("b.stl", "stl", "/b.stl")];
+    expect(slicerFile(model({ files }), [], true)?.name).toBe("b.stl");
+  });
+  it("slicer skips a pathless part file", () => {
+    const m = model({ files: [file("model.obj", "obj", "/model.obj")] });
+    expect(slicerFile(m, [file("part.stl", "stl")], true)?.name).toBe("model.obj");
+  });
+  it("CAD skips a pathless part file", () => {
+    const m = model({ files: [file("model.obj", "obj", "/model.obj")] });
+    expect(cadFile(m, [file("part.step", "step")], true)?.name).toBe("model.obj");
+  });
+  it("slicer sorts project names in code-unit order", () => {
+    expect(slicerFile(model({ files: [file("b.3mf", "3mf"), file("B.3mf", "3mf")] }), [], false)?.name).toBe("B.3mf");
+  });
+  it("gcode project matching requires the complete suffix", () => {
+    expect(isGcodeProject("a.gcode.3mf.bak")).toBe(false);
+    expect(isGcodeProject("gcode.3mf")).toBe(false);
+  });
+  it("isGcodeProject is case-insensitive", () => {
+    expect(isGcodeProject("A.GCODE.3MF")).toBe(true);
+    expect(isGcodeProject("A.3mf")).toBe(false);
   });
 });
 

@@ -1,7 +1,7 @@
 /* tauri.ts — thin bridge to the Rust backend. In a plain browser (dev/preview
    without Tauri) isTauri is false and callers fall back to mock data. */
 
-import type { Dataset, Library, ScanOptions, QuickResults, Model, PrintStatus, PlatesResult } from "../data/types";
+import type { Dataset, Library, ScanOptions, QuickResults, Model, PrintStatus, PlatesResult, SlicerStatus, ProgramChoice } from "../data/types";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -55,6 +55,13 @@ export const api = {
       index, ranked best-first — lets the client-side filter (applyFilters) match
       filenames without the slim grid payload shipping every filename. */
   searchModelIds: (query: string) => invoke<string[]>("search_model_ids", { query }),
+  slicerStatus: () => invoke<SlicerStatus>("slicer_status"),
+  setSlicer: (app: string) => invoke<SlicerStatus>("set_slicer", { app }),
+  openInSlicer: (path: string) => invoke<void>("open_in_slicer", { path }),
+  programChoice: (role: string) => invoke<ProgramChoice | null>("program_choice", { role }),
+  pickProgram: (role: string) => invoke<ProgramChoice | null>("pick_program", { role }),
+  clearProgram: (role: string) => invoke<void>("clear_program", { role }),
+  openInCad: (path: string) => invoke<void>("open_in_cad", { path }),
   getSetting: (key: string) => invoke<string | null>("get_setting", { key }),
   setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
   getQuickfindShortcut: () => invoke<string>("get_quickfind_shortcut"),
