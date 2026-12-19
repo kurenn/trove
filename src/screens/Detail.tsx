@@ -1,14 +1,15 @@
 /* Detail.tsx — model detail: live viewer, specs, parts, folder actions, similar. */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon, Avatar, Tag } from "../components/Icons";
 import { Thumb, Viewer3D, type ViewerMode } from "../three/Viewer";
 import { MiniCard, StatusBadge } from "../components/cards";
-import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateProject, plateLabel, plateAriaLabel, platesSummary } from "../data/dataset";
+import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateProject, plateLabel, plateAriaLabel, platesSummary, slicerFile, cadFile } from "../data/dataset";
 import { CollectionMenu } from "../components/CollectionMenu";
 import { useApp } from "../lib/store";
-import { isTauri, revealInManager, copyText } from "../lib/tauri";
-import type { Creator, Model, ModelFile, PrintStatus } from "../data/types";
+import { isTauri, api, revealInManager, copyText } from "../lib/tauri";
+import { mockSlicerStatus, mockProgramChoice, mockOpen } from "../data/mock";
+import type { Creator, Model, ModelFile, PrintStatus, SlicerStatus, ProgramChoice } from "../data/types";
 
 const UNKNOWN_CREATOR: Creator = { id: "", name: "Unknown", handle: "", models: 0, blurb: "", tone: "var(--ink-3)" };
 
@@ -19,6 +20,18 @@ const PART_CAP = 10;
 // Editable / project / bundle files worth surfacing on their own (Blender scenes,
 // 3MF projects, slicer projects, archives) — distinct from the printable meshes.
 const SOURCE_TYPES = ["blend", "3mf", "chitubox", "lys", "zip"];
+
+// Slicer / CAD handoff. Each read is loading → ready | error, so a failed read is
+// shown as such (with Retry) rather than guessed at or left on "Checking…".
+type SlicerRead = { state: "loading" } | { state: "ready"; status: SlicerStatus } | { state: "error"; error: string };
+type CadRead = { state: "loading" } | { state: "ready"; choice: ProgramChoice | null } | { state: "error"; error: string };
+const SLICER_READ_ERROR = "Couldn't check your slicer choice.";
+const CAD_READ_ERROR = "Couldn't check your CAD choice.";
+const readSlicer = () => isTauri ? api.slicerStatus() : mockSlicerStatus();
+const readCad = () => isTauri ? api.programChoice("cad") : mockProgramChoice("cad");
+// Backend rejections are user-facing strings; anything else gets the fallback copy.
+const errText = (e: unknown, fallback: string) =>
+  typeof e === "string" && e ? e : e instanceof Error && e.message ? e.message : fallback;
 
 export function DetailScreen({ model }: { model: Model }) {
   const nav = useApp((s) => s.nav);
@@ -74,6 +87,48 @@ export function DetailScreen({ model }: { model: Model }) {
   const [loadingKey, setLoadingKey] = useState<string | undefined>();
   const [retryKey, setRetryKey] = useState<string | undefined>();
   useEffect(() => { void loadPlates(project); }, [projectKey]);
+
+  // Slicer + CAD choices, read at mount. A token per read drops late responses from
+  // an older request (Retry, unmount), so a stale answer never overwrites a newer one.
+  const [slicer, setSlicer] = useState<SlicerRead>({ state: "loading" });
+  const [cad, setCad] = useState<CadRead>({ state: "loading" });
+  const [launchMsg, setLaunchMsg] = useState("");
+  const slicerToken = useRef(0);
+  const cadToken = useRef(0);
+  const launching = useRef(false);
+  // Bumped on model change and unmount: a launch that settles later is stale and stays silent.
+  const launchGen = useRef(0);
+  // The failure text is written in a task of its own, after the region was cleared (see launch()).
+  const launchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadSlicer = () => {
+    const token = ++slicerToken.current;
+    setSlicer({ state: "loading" });
+    readSlicer().then(
+      (result) => { if (token === slicerToken.current) setSlicer({ state: "ready", status: result }); },
+      () => { if (token === slicerToken.current) setSlicer({ state: "error", error: SLICER_READ_ERROR }); },
+    );
+  };
+  const loadCad = () => {
+    const token = ++cadToken.current;
+    setCad({ state: "loading" });
+    readCad().then(
+      (choice) => { if (token === cadToken.current) setCad({ state: "ready", choice }); },
+      () => { if (token === cadToken.current) setCad({ state: "error", error: CAD_READ_ERROR }); },
+    );
+  };
+  useEffect(() => {
+    loadSlicer();
+    loadCad();
+    return () => { slicerToken.current++; cadToken.current++; };
+  }, []);
+  useEffect(() => {
+    setLaunchMsg("");
+    return () => {
+      launchGen.current++;
+      launching.current = false;
+      if (launchTimer.current !== null) { clearTimeout(launchTimer.current); launchTimer.current = null; }
+    };
+  }, [m.id]);
   const currentPlates = projectKey && plates?.key === projectKey ? plates : null;
   useEffect(() => {
     setLoadingKey(undefined);
@@ -121,6 +176,73 @@ export function DetailScreen({ model }: { model: Model }) {
     }
     toast("Revealed in your file manager");
   };
+  // What each button hands over: Tauri needs a real path, the browser mock does not.
+  const slicerTarget = slicerFile(m, part.files, isTauri);
+  const cadTarget = cadFile(m, part.files, isTauri);
+  // The saved slicer is named only once it has been read; until then (or if the read failed) it is "your slicer".
+  const slicerName = slicer.state === "ready" ? slicer.status.name : "your slicer";
+  const cadName = cad.state === "ready" && cad.choice ? cad.choice.name : "your CAD program";
+  let slicerNote: string;
+  let slicerReady = false;
+  if (slicer.state === "error") slicerNote = slicer.error;
+  else if (slicer.state === "loading") slicerNote = "Checking your slicer…";
+  else if (hydrating) slicerNote = `Checking for ${slicerName}…`;
+  else if (!slicerTarget) slicerNote = "No file in this model that a slicer can open.";
+  else if (!slicer.status.found) slicerNote = slicer.status.reason ?? `Couldn't check ${slicerName} right now.`;
+  else { slicerNote = `→ ${slicerTarget.name}`; slicerReady = true; }
+  let cadNote: string;
+  let cadReady = false;
+  if (cad.state === "error") cadNote = cad.error;
+  else if (cad.state === "loading" || hydrating) cadNote = "Checking for your CAD program…";
+  else if (cad.choice && !cad.choice.found) cadNote = cad.choice.reason ?? `Couldn't check ${cad.choice.name} right now.`;
+  else if (!cadTarget) cadNote = "No file in this model that a CAD program can open.";
+  else { cadNote = `→ ${cadTarget.name}`; cadReady = true; }
+  // Absent only when the read succeeded and says there is no program.
+  const showCad = cad.state !== "ready" || cad.choice !== null;
+
+  // One launch at a time; success toasts, failure is written to the live region and toasted.
+  const launch = async (file: ModelFile, app: string, start: () => Promise<void>) => {
+    if (launching.current) return;
+    launching.current = true;
+    const gen = launchGen.current;
+    if (launchTimer.current !== null) { clearTimeout(launchTimer.current); launchTimer.current = null; }
+    setLaunchMsg("");
+    try {
+      await start();
+      if (gen === launchGen.current) toast(`Opening ${file.name} in ${app}…`);
+    } catch (e) {
+      if (gen === launchGen.current) {
+        const msg = errText(e, `Couldn't open ${file.name} in ${app}.`);
+        // The region was emptied when this launch started; the text goes in later, as a separate
+        // DOM update, so two identical failures read empty → message → empty → message.
+        launchTimer.current = setTimeout(() => {
+          launchTimer.current = null;
+          if (gen === launchGen.current) setLaunchMsg(msg);
+        }, 100);
+        toast(msg);
+      }
+    } finally {
+      if (gen === launchGen.current) launching.current = false;
+    }
+  };
+  const openInSlicer = () => {
+    if (!slicerReady || !slicerTarget || slicer.state !== "ready") return;
+    const { name } = slicer.status;
+    const path = slicerTarget.path;
+    void launch(slicerTarget, name, () => isTauri && path ? api.openInSlicer(path) : mockOpen(slicerTarget.name, name, "openInSlicer"));
+  };
+  const openInCad = () => {
+    if (!cadReady || !cadTarget || cad.state !== "ready" || !cad.choice) return;
+    const { name } = cad.choice;
+    const path = cadTarget.path;
+    void launch(cadTarget, name, () => isTauri && path ? api.openInCad(path) : mockOpen(cadTarget.name, name, "openInCad"));
+  };
+  const noteRow = (id: string, text: string, retryLabel?: string, onRetry?: () => void): ReactNode =>
+    <div className="launch-note">
+      <span id={id}>{text}</span>
+      {onRetry && <button type="button" className="btn btn-sm" aria-label={retryLabel} onClick={onRetry}>Retry</button>}
+    </div>;
+
   const copyPath = async () => {
     try { await copyText(m.folder); toast("Path copied to clipboard"); }
     catch { toast("Path copied to clipboard"); }
@@ -251,6 +373,13 @@ export function DetailScreen({ model }: { model: Model }) {
               </div>
             </div>
             <button className="btn btn-primary" style={{ width: "100%", marginTop: 12 }} onClick={openFolder} disabled={hydrating}><Icon name="folder" size={17} /> Open folder</button>
+            <button className="btn" style={{ width: "100%", marginTop: 10 }} onClick={openInSlicer} disabled={!slicerReady} aria-describedby="slicer-note"><Icon name="printer" size={17} /> Open in {slicerName}</button>
+            {noteRow("slicer-note", slicerNote, "Retry checking your slicer choice", slicer.state === "error" ? loadSlicer : undefined)}
+            {showCad && <>
+              <button className="btn" style={{ width: "100%", marginTop: 10 }} onClick={openInCad} disabled={!cadReady} aria-describedby="cad-note"><Icon name="wand" size={17} /> Edit in {cadName}</button>
+              {noteRow("cad-note", cadNote, "Retry checking your CAD choice", cad.state === "error" ? loadCad : undefined)}
+            </>}
+            <div aria-live="polite" aria-atomic="true" className="launch-live">{launchMsg}</div>
             <button className="btn" style={{ width: "100%", marginTop: 10 }} onClick={copyPath} disabled={hydrating}><Icon name="link" size={16} /> Copy path</button>
           </div>
 

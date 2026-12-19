@@ -322,6 +322,24 @@
 .plate-label { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
 .plate-note { color: var(--ink); font-size: 12.5px; margin: 10px 0 0; }
 
+/* Slicer / CAD handoff: the note under each button names the target or the reason it is off. */
+.launch-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 2px 0; color: var(--ink); font-size: 12.5px; overflow-wrap: anywhere; }
+.launch-note .btn { flex-shrink: 0; }
+.launch-live { color: var(--ink); font-size: 13px; margin: 8px 2px 0; overflow-wrap: anywhere; }
+.launch-live:empty { margin: 0; padding: 0; }
+
+/* Settings → Libraries: slicer select and CAD program rows. */
+.prog-panel .set-row .rd { max-width: 460px; }
+.prog-panel select.input { width: auto; min-width: 170px; height: 32px; }
+.prog-status-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.prog-status { margin: 2px 0 0; color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+.prog-status:empty { margin: 0; padding: 0; }
+.prog-current { min-width: 0; margin: 4px 0 0; }
+.prog-name { font-weight: 700; font-size: 14px; }
+.prog-path { color: var(--ink-2); font-size: 12.5px; overflow-wrap: anywhere; }
+.prog-title:focus { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: var(--r-sm); }
+.prog-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
 /* parts selector */
 .part-row { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 8px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); cursor: pointer; transition: border-color .14s, background .14s; font-family: var(--font-body); color: var(--ink); }
 .part-row + .part-row { margin-top: 8px; }
