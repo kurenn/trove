@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary } from "./dataset";
+import { SLICERS, slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary } from "./dataset";
 import { useApp } from "../lib/store";
 import { MOCK_DATASET } from "./mock";
 import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
@@ -396,6 +396,16 @@ describe("handoff file selection", () => {
   it("slicerId: unknown → bambu", () => {
     expect(slicerId("zzz")).toBe("bambu");
     expect(slicerId("orca")).toBe("orca");
+  });
+  it("SLICERS includes custom with programRole slicer", () => {
+    const entry = SLICERS.find((s) => s.id === "custom")!;
+    expect(entry.label).toBe("Other program…");
+    expect(entry.programRole).toBe("slicer");
+    // The presets are launched from the table, not from a picked program.
+    expect(SLICERS.filter((s) => s.id !== "custom").every((s) => s.programRole === undefined)).toBe(true);
+  });
+  it("slicerId(\"custom\") → \"custom\"", () => {
+    expect(slicerId("custom")).toBe("custom");
   });
   it("slicer prefers the selected part over competing model meshes", () => {
     expect(slicerFile(model({ files: [file("model.obj", "obj")] }), [file("part.stl", "stl")], false)?.name).toBe("part.stl");

@@ -65,6 +65,7 @@ export const printStatusLabel = (s: PrintStatus) =>
 export const SLICERS: { id: string; label: string; programRole?: string }[] = [
   { id: "bambu", label: "Bambu Studio" },
   { id: "orca", label: "OrcaSlicer" },
+  { id: "custom", label: "Other program…", programRole: "slicer" },
 ];
 export const slicerId = (v: string) => SLICERS.some((s) => s.id === v) ? v : "bambu";
 export const isGcodeProject = (name: string) => /\.gcode\.3mf$/i.test(name);

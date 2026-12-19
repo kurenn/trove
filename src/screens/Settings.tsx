@@ -13,7 +13,7 @@ import type { SlicerStatus, ProgramChoice } from "../data/types";
 type TabId = "profile" | "library" | "appearance" | "advanced";
 
 const SLICER_READ_ERROR = "Couldn't check your slicer choice.";
-const PROGRAM_READ_ERROR = "Couldn't check your CAD choice.";
+const programReadError = (noun: string) => `Couldn't check your ${noun} choice.`;
 // Backend rejections are user-facing strings; anything else gets the fallback copy.
 const errText = (e: unknown, fallback: string) =>
   typeof e === "string" && e ? e : e instanceof Error && e.message ? e.message : fallback;
@@ -90,6 +90,15 @@ function SlicerPanel() {
     load();
     return () => { token.current++; };
   }, []);
+  // The program row changed what the selected slicer means: re-read the status in place, so
+  // the row stays mounted (and keeps focus) instead of going back through "loading".
+  const refresh = () => {
+    const mine = ++token.current;
+    readSlicer().then(
+      (status) => { if (mine === token.current) setView({ phase: "ready", app: status.app, status, message: null }); },
+      () => { if (mine === token.current) setView({ phase: "error", app: null, status: null, message: SLICER_READ_ERROR }); },
+    );
+  };
   // Disabling the select drops focus; put it back (or on Retry) once the request settles.
   // The request stays pending until an enabled target exists (another panel's operation can
   // keep the select disabled), and is dropped if the user has moved focus elsewhere.
@@ -128,6 +137,8 @@ function SlicerPanel() {
     ?? (view.phase === "loading" || view.phase === "pending" ? "Checking…"
       : view.status ? (view.status.found ? "Found" : view.status.reason ?? `Couldn't check ${view.status.name} right now.`) : "");
   const line = useAnnounced(lineRaw, view.message !== null);
+  // A slicer that is a picked program (not a preset) gets the same Choose / Clear row as CAD.
+  const programRole = SLICERS.find((x) => x.id === view.app)?.programRole;
   return (
     <div className="panel prog-panel" ref={panelRef}>
       <div className="panel-h"><Icon name="printer" size={18} /> Slicer</div>
@@ -147,6 +158,11 @@ function SlicerPanel() {
         <div className="prog-status" id="slicer-status" aria-live="polite" aria-atomic="true">{line}</div>
         {view.phase === "error" && <button type="button" ref={retryRef} className="btn btn-sm" aria-label="Retry checking your slicer choice" onClick={() => { refocus.current = true; load(); }}>Retry</button>}
       </div>
+      {programRole && (
+        <ProgramRow key={programRole} role={programRole} idPrefix="slicer-program" noun="slicer" title="Slicer program"
+                    desc="The program that “Open in …” on a model’s page starts. Trove hands it the model’s file."
+                    empty="No program chosen." onChanged={refresh} />
+      )}
     </div>
   );
 }
@@ -157,7 +173,7 @@ function SlicerPanel() {
 // mounted and enabled; else the enabled Retry; else Choose; else the row title.
 type ProgramView = { phase: "loading" | "ready" | "pending" | "error"; choice: ProgramChoice | null; message: string | null };
 
-function ProgramRow({ role, idPrefix, title, desc, empty }: { role: string; idPrefix: string; title: string; desc: string; empty: string }) {
+function ProgramRow({ role, idPrefix, title, desc, empty, noun = "CAD", onChanged }: { role: string; idPrefix: string; title: string; desc: string; empty: string; noun?: string; onChanged?: () => void }) {
   const [view, setView] = useState<ProgramView>({ phase: pendingOp ? "pending" : "loading", choice: null, message: null });
   const opBusy = useOpBusy();
   const token = useRef(0);
@@ -172,7 +188,7 @@ function ProgramRow({ role, idPrefix, title, desc, empty }: { role: string; idPr
     setView({ phase: wait ? "pending" : "loading", choice: null, message: null });
     (wait ? wait.then(() => readProgram(role)) : readProgram(role)).then(
       (choice) => { if (mine === token.current) setView({ phase: "ready", choice, message: null }); },
-      () => { if (mine === token.current) setView({ phase: "error", choice: null, message: PROGRAM_READ_ERROR }); },
+      () => { if (mine === token.current) setView({ phase: "error", choice: null, message: programReadError(noun) }); },
     );
   };
   useEffect(() => {
@@ -197,14 +213,17 @@ function ProgramRow({ role, idPrefix, title, desc, empty }: { role: string; idPr
     try {
       const result = await startOp(work);
       // A cancelled pick (null) leaves the display as it was; a clear passes `undefined` → none.
-      if (mine === token.current) setView((v) => ({ phase: "ready", choice: result === undefined ? null : result ?? v.choice, message: null }));
+      if (mine === token.current) {
+        setView((v) => ({ phase: "ready", choice: result === undefined ? null : result ?? v.choice, message: null }));
+        if (result !== null) onChanged?.(); // a cancelled pick changed nothing
+      }
     } catch (e) {
       const message = errText(e, fallback);
       try {
         const choice = await readProgram(role); // show what is actually saved
         if (mine === token.current) setView({ phase: "ready", choice, message });
       } catch {
-        if (mine === token.current) setView({ phase: "error", choice: null, message: PROGRAM_READ_ERROR });
+        if (mine === token.current) setView({ phase: "error", choice: null, message: programReadError(noun) });
       }
     }
   };
@@ -232,7 +251,7 @@ function ProgramRow({ role, idPrefix, title, desc, empty }: { role: string; idPr
       </div>
       <div className="prog-status-row">
         <div className="prog-status" id={`${idPrefix}-status`} aria-live="polite" aria-atomic="true">{status}</div>
-        {view.phase === "error" && <button type="button" ref={retryRef} className="btn btn-sm" aria-label="Retry checking your CAD choice" onClick={() => { focusOn.current = "retry"; load(); }}>Retry</button>}
+        {view.phase === "error" && <button type="button" ref={retryRef} className="btn btn-sm" aria-label={`Retry checking your ${noun} choice`} onClick={() => { focusOn.current = "retry"; load(); }}>Retry</button>}
       </div>
     </div>
   );

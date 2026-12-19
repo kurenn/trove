@@ -7,6 +7,7 @@ The section for each version becomes that version's GitHub release notes.
 ### Added
 - **Open a model in your slicer.** Choose Bambu Studio or OrcaSlicer in Settings → Libraries; Trove hands over the project or mesh and the slicer takes it from there.
 - **Edit in your CAD program.** Pick the program once in Settings → Libraries; the model page gets an Edit button. When the model has no file the program can open, the button is disabled and explains why.
+- **Any other slicer.** Choose "Other program…" in Settings → Libraries and pick the program; Trove hands the file to it the same way.
 - **Keep track of what you want to print.** Mark a model **To print** or **Printed**, see its status on cards and lists, and filter your library by status. Your choice stays through rescans.
 - **See and tick off project plates.** Open a Bambu Studio or OrcaSlicer 3MF project to see its build plates and previews, and mark each plate printed. Trove notes when it cannot show every plate or preview.
 

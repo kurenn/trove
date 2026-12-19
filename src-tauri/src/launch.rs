@@ -147,19 +147,38 @@ impl SlicerApp {
     }
 }
 
-/// Stored value → slicer. Anything unknown (or absent) reads as Bambu Studio.
-pub fn slicer_from_stored(v: Option<&str>) -> SlicerApp {
-    match v {
-        Some("orca") => SlicerApp::Orca,
-        _ => SlicerApp::Bambu,
+/// The slicer setting: a preset from the table above, or the program chosen with the native
+/// picker (role `slicer`, stored under `slicer_program`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlicerChoice {
+    Preset(SlicerApp),
+    Custom,
+}
+
+impl SlicerChoice {
+    pub fn id(self) -> &'static str {
+        match self {
+            SlicerChoice::Preset(app) => app.id(),
+            SlicerChoice::Custom => "custom",
+        }
     }
 }
 
-/// What `set_slicer` accepts: the fixed set only.
-pub fn set_slicer_value(v: &str) -> Result<SlicerApp, String> {
+/// Stored value → slicer. Anything unknown (or absent) reads as Bambu Studio.
+pub fn slicer_from_stored(v: Option<&str>) -> SlicerChoice {
     match v {
-        "bambu" => Ok(SlicerApp::Bambu),
-        "orca" => Ok(SlicerApp::Orca),
+        Some("orca") => SlicerChoice::Preset(SlicerApp::Orca),
+        Some("custom") => SlicerChoice::Custom,
+        _ => SlicerChoice::Preset(SlicerApp::Bambu),
+    }
+}
+
+/// What `set_slicer` accepts: the fixed set only (the two presets and `custom`).
+pub fn set_slicer_value(v: &str) -> Result<SlicerChoice, String> {
+    match v {
+        "bambu" => Ok(SlicerChoice::Preset(SlicerApp::Bambu)),
+        "orca" => Ok(SlicerChoice::Preset(SlicerApp::Orca)),
+        "custom" => Ok(SlicerChoice::Custom),
         _ => Err("Unknown slicer.".to_string()),
     }
 }
@@ -693,27 +712,45 @@ fn status_of(app: SlicerApp, found: &Probe) -> SlicerStatus {
 
 // ── Commands (blocking bodies) ───────────────────────────────────────────────
 
-fn read_slicer(conn: &Connection) -> Result<SlicerApp, String> {
+fn read_slicer(conn: &Connection) -> Result<SlicerChoice, String> {
     let stored = crate::index::read_setting(conn, SLICER_APP_KEY)?;
     Ok(slicer_from_stored(stored.as_deref()))
 }
 
+const NO_SLICER_PROGRAM: &str = "No slicer program is chosen. Pick one in Settings → Libraries.";
+
+/// Status of the program chosen for the `custom` slicer. The stored path is revalidated on
+/// every read (`program_choice_blocking` releases the DB lock before any metadata call).
+fn custom_status(db: &Db, os: TargetOs, meta: MetaFn) -> Result<SlicerStatus, String> {
+    Ok(match program_choice_blocking(db, "slicer", os, meta)? {
+        Some(c) => SlicerStatus { app: "custom".into(), name: c.name, found: c.found, reason: c.reason },
+        None => SlicerStatus { app: "custom".into(), name: "your slicer".into(), found: false, reason: Some(NO_SLICER_PROGRAM.into()) },
+    })
+}
+
+fn status_of_choice(db: &Db, choice: SlicerChoice, os: TargetOs, loc: &Locations, meta: MetaFn) -> Result<SlicerStatus, String> {
+    match choice {
+        SlicerChoice::Preset(app) => Ok(status_of(app, &probe::probe(app, os, loc, meta))),
+        SlicerChoice::Custom => custom_status(db, os, meta),
+    }
+}
+
 /// The DB lock is held only inside `read_slicer`; the probe runs after it is released.
 pub fn slicer_status_blocking(db: &Db, os: TargetOs, loc: &Locations, meta: MetaFn) -> Result<SlicerStatus, String> {
-    let app = {
+    let choice = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         read_slicer(&conn)?
     };
-    Ok(status_of(app, &probe::probe(app, os, loc, meta)))
+    status_of_choice(db, choice, os, loc, meta)
 }
 
 pub fn set_slicer_blocking(db: &Db, value: &str, os: TargetOs, loc: &Locations, meta: MetaFn) -> Result<SlicerStatus, String> {
-    let app = set_slicer_value(value)?;
+    let choice = set_slicer_value(value)?;
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        crate::index::write_setting(&conn, SLICER_APP_KEY, app.id())?;
+        crate::index::write_setting(&conn, SLICER_APP_KEY, choice.id())?;
     }
-    Ok(status_of(app, &probe::probe(app, os, loc, meta)))
+    status_of_choice(db, choice, os, loc, meta)
 }
 
 /// Open an indexed document in the chosen slicer. The DB lock is held for the membership
@@ -735,14 +772,20 @@ pub fn open_in_slicer_blocking(
         },
         meta,
     )?;
-    let app = {
+    let choice = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         read_slicer(&conn)?
     };
-    match probe::probe(app, os, loc, meta) {
-        Probe::Found(candidate) => hand_off(&candidate, app.name(), doc, os, launcher),
-        Probe::NotFound => Err(not_found_reason(app)),
-        Probe::Unavailable => Err(unavailable_reason(app)),
+    match choice {
+        SlicerChoice::Preset(app) => match probe::probe(app, os, loc, meta) {
+            Probe::Found(candidate) => hand_off(&candidate, app.name(), doc, os, launcher),
+            Probe::NotFound => Err(not_found_reason(app)),
+            Probe::Unavailable => Err(unavailable_reason(app)),
+        },
+        SlicerChoice::Custom => {
+            let selected = program_choice_blocking(db, "slicer", os, meta)?.ok_or_else(|| NO_SLICER_PROGRAM.to_string())?;
+            hand_off_program(selected, doc, os, launcher)
+        }
     }
 }
 
@@ -772,7 +815,7 @@ pub async fn slicer_status(app: tauri::AppHandle) -> Result<SlicerStatus, String
     .await
 }
 
-/// Choose the slicer: `bambu` or `orca` only.
+/// Choose the slicer: `bambu`, `orca` or `custom` (the program picked for role `slicer`).
 #[tauri::command]
 pub async fn set_slicer(handle: tauri::AppHandle, app: String) -> Result<SlicerStatus, String> {
     blocking(move || {
@@ -795,7 +838,7 @@ pub async fn open_in_slicer(app: tauri::AppHandle, path: String) -> Result<(), S
 
 // ── Native program choices ───────────────────────────────────────────────────
 
-const ROLES: &[(&str, &str)] = &[("cad", CAD_PROGRAM_KEY)];
+const ROLES: &[(&str, &str)] = &[("cad", CAD_PROGRAM_KEY), ("slicer", SLICER_PROGRAM_KEY)];
 fn role_key(role: &str) -> Result<&'static str, String> {
     ROLES.iter().find(|(r, _)| *r == role).map(|(_, k)| *k).ok_or_else(|| "Unknown program role.".to_string())
 }
@@ -855,6 +898,11 @@ fn open_in_cad_blocking(db: &Db, doc: &str, os: TargetOs, meta: MetaFn, launcher
         crate::index::require_indexed_file(&conn, d)
     }, meta)?;
     let selected = program_choice_blocking(db, "cad", os, meta)?.ok_or_else(|| "No CAD program is chosen. Choose one in Settings → Libraries.".to_string())?;
+    hand_off_program(selected, doc, os, launcher)
+}
+/// Launch a picked program, already revalidated by `program_choice_blocking` (a failed
+/// revalidation is its reason, nothing launched), with `doc` as the only operand.
+fn hand_off_program(selected: ProgramChoice, doc: &str, os: TargetOs, launcher: &dyn Launcher) -> Result<(), String> {
     if let Some(reason) = selected.reason { return Err(reason); }
     let candidate = Candidate { path: PathBuf::from(&selected.path), kind: if os == TargetOs::MacOs { CandidateKind::AppBundle } else { CandidateKind::Executable } };
     hand_off(&candidate, &selected.name, doc, os, launcher)
@@ -1409,22 +1457,35 @@ mod tests {
 
     #[test]
     fn set_slicer_fixed_set() {
-        assert_eq!(set_slicer_value("bambu"), Ok(SlicerApp::Bambu));
-        assert_eq!(set_slicer_value("orca"), Ok(SlicerApp::Orca));
-        // U6a flips `custom`; the negative stays after that commit is reverted.
-        for bad in ["custom", "prusa", "", "Orca", "orca "] {
+        assert_eq!(set_slicer_value("bambu"), Ok(SlicerChoice::Preset(SlicerApp::Bambu)));
+        assert_eq!(set_slicer_value("orca"), Ok(SlicerChoice::Preset(SlicerApp::Orca)));
+        for bad in ["prusa", "", "Orca", "orca ", "Custom", "custom "] {
             assert!(set_slicer_value(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
+    fn set_slicer_accepts_custom() {
+        assert!(set_slicer_value("custom").is_ok());
+        assert_eq!(set_slicer_value("custom"), Ok(SlicerChoice::Custom));
+        assert_eq!(slicer_from_stored(Some("custom")), SlicerChoice::Custom);
+        let (db, _) = temp_db("set_custom");
+        let l = loc();
+        let s = set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap();
+        assert_eq!(s.app, "custom");
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), SLICER_APP_KEY).unwrap().as_deref(), Some("custom"));
+        // Presets stay selectable afterwards.
+        assert_eq!(set_slicer_blocking(&db, "orca", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap().app, "orca");
+    }
+
+    #[test]
     fn unknown_stored_slicer_reads_bambu() {
-        assert_eq!(slicer_from_stored(Some("zzz")), SlicerApp::Bambu);
-        assert_eq!(slicer_from_stored(Some("")), SlicerApp::Bambu);
-        assert_eq!(slicer_from_stored(Some("custom")), SlicerApp::Bambu);
-        assert_eq!(slicer_from_stored(None), SlicerApp::Bambu);
-        assert_eq!(slicer_from_stored(Some("orca")), SlicerApp::Orca);
-        assert_eq!(slicer_from_stored(Some("bambu")), SlicerApp::Bambu);
+        let bambu = SlicerChoice::Preset(SlicerApp::Bambu);
+        assert_eq!(slicer_from_stored(Some("zzz")), bambu);
+        assert_eq!(slicer_from_stored(Some("")), bambu);
+        assert_eq!(slicer_from_stored(None), bambu);
+        assert_eq!(slicer_from_stored(Some("orca")), SlicerChoice::Preset(SlicerApp::Orca));
+        assert_eq!(slicer_from_stored(Some("bambu")), bambu);
     }
 
     // ── program validation (Linux rows; macOS and Windows rows belong to the program-choice unit) ──
@@ -1596,10 +1657,151 @@ mod tests {
         assert_eq!((s.app.as_str(), s.found, s.reason), ("orca", true, None));
 
         // A rejected value changes nothing.
-        assert!(set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|p| present.meta(p)).is_err());
+        assert!(set_slicer_blocking(&db, "prusa", TargetOs::Linux, &l, &|p| present.meta(p)).is_err());
         let s = slicer_status_blocking(&db, TargetOs::Linux, &l, &|p| present.meta(p)).unwrap();
         assert_eq!(s.app, "orca");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── custom slicer: one program chosen with the picker (role `slicer`) ──
+
+    const REPICK_FOO: &str = "Foo isn't where it was when you chose it. Choose it again in Settings → Libraries.";
+
+    #[test]
+    fn custom_status_without_program_has_reason() {
+        let (db, _) = temp_db("custom_none");
+        let l = loc();
+        set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap();
+        let meta = |_: &Path| -> io::Result<Meta> { panic!("nothing is chosen, nothing is checked") };
+        let status = slicer_status_blocking(&db, TargetOs::Linux, &l, &meta).unwrap();
+        assert!(!status.found);
+        assert_eq!((status.app.as_str(), status.name.as_str()), ("custom", "your slicer"));
+        assert_eq!(status.reason.as_deref(), Some("No slicer program is chosen. Pick one in Settings → Libraries."));
+        // Cleared (empty) reads the same as never chosen.
+        crate::index::write_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY, "").unwrap();
+        assert_eq!(slicer_status_blocking(&db, TargetOs::Linux, &l, &meta).unwrap(), status);
+    }
+
+    #[test]
+    fn custom_status_revalidates_stored_program() {
+        let (db, _) = temp_db("custom_reval");
+        let l = loc();
+        let program = "/opt/Foo";
+        set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap();
+        crate::index::write_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY, program).unwrap();
+        let repick_copy = REPICK_FOO.to_string();
+        for (entry, expected) in [(Err(io::ErrorKind::NotFound), repick_copy.as_str()), (Ok(DIR), "Couldn't use Foo right now."), (Ok(FILE), "Couldn't use Foo right now.")] {
+            let fs = Fs::new(&[(program, entry)]);
+            let meta = |p: &Path| { assert!(db.0.try_lock().is_ok()); fs.meta(p) };
+            let status = slicer_status_blocking(&db, TargetOs::Linux, &l, &meta).unwrap();
+            assert_eq!(status.reason, Some(expected.to_string()));
+            assert!(!status.found);
+            assert_eq!((status.app.as_str(), status.name.as_str()), ("custom", "Foo"));
+            // The choice is kept as chosen.
+            assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY).unwrap().as_deref(), Some(program));
+        }
+        let fs = Fs::new(&[(program, Ok(EXEC))]);
+        let status = slicer_status_blocking(&db, TargetOs::Linux, &l, &|p| fs.meta(p)).unwrap();
+        assert_eq!((status.found, status.reason, status.name.as_str()), (true, None, "Foo"));
+        // Setting `custom` answers with the same status.
+        let again = set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|p| fs.meta(p)).unwrap();
+        assert!(again.found);
+    }
+
+    #[test]
+    fn custom_plan_is_program_then_doc() {
+        let (db, _) = temp_db("custom_plan");
+        let l = loc();
+        let doc = "/x/Boat/boat.3mf";
+        set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap();
+        let launch = |os: TargetOs, program: &str, kind| {
+            crate::index::write_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY, program).unwrap();
+            let fs = Fs::new(&[(doc, Ok(FILE)), (program, Ok(kind))]);
+            let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+            assert_eq!(open_in_slicer_blocking(&db, doc, os, &l, &|p| fs.meta(p), &launcher), Ok(()));
+            launcher
+        };
+        // Linux: [program, doc], nothing else, program as stored.
+        let launcher = launch(TargetOs::Linux, "/opt/./My Slicer", EXEC);
+        assert!(launcher.mac_calls.borrow().is_empty());
+        let calls = launcher.start_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let argv = calls[0].argv();
+        assert_eq!(os_strs(&argv), ["/opt/./My Slicer", doc]);
+        assert_eq!(argv.len(), 2);
+        // Windows: [exe, doc] (the document is an indexed Windows path).
+        let wdoc = "C:\\Lib\\Boat\\boat.3mf";
+        db.0.lock().unwrap().execute("INSERT INTO files (model_id,name,type,path) VALUES ('m1','w.3mf','3mf',?1)", [wdoc]).unwrap();
+        crate::index::write_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY, "C:\\Tools\\Slicer.exe").unwrap();
+        let fs = Fs::new(&[(wdoc, Ok(FILE)), ("C:\\Tools\\Slicer.exe", Ok(EXEC))]);
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        assert_eq!(open_in_slicer_blocking(&db, wdoc, TargetOs::Windows, &l, &|p| fs.meta(p), &launcher), Ok(()));
+        assert_eq!(os_strs(&launcher.start_calls.borrow()[0].argv()), ["C:\\Tools\\Slicer.exe", wdoc]);
+        // macOS: the opener gets the stored bundle path and the document.
+        let launcher = launch(TargetOs::MacOs, "/Applications/Prusa Slicer.app", DIR);
+        assert!(launcher.start_calls.borrow().is_empty());
+        assert_eq!(*launcher.mac_calls.borrow(), vec![(doc.to_string(), PathBuf::from("/Applications/Prusa Slicer.app"))]);
+    }
+
+    #[test]
+    fn custom_open_refuses_without_a_usable_program() {
+        let (db, _) = temp_db("custom_refuse");
+        let l = loc();
+        let doc = "/x/Boat/boat.3mf";
+        set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap();
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        let fs = Fs::new(&[(doc, Ok(FILE))]);
+        let meta = |p: &Path| { assert!(db.0.try_lock().is_ok()); fs.meta(p) };
+        // The document gate runs first.
+        assert_eq!(open_in_slicer_blocking(&db, "/x/not-indexed", TargetOs::Linux, &l, &meta, &launcher), Err(NOT_INDEXED.into()));
+        // No program chosen.
+        assert_eq!(open_in_slicer_blocking(&db, doc, TargetOs::Linux, &l, &meta, &launcher), Err("No slicer program is chosen. Pick one in Settings → Libraries.".into()));
+        // A stored program that has gone missing or changed type is not launched.
+        crate::index::write_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY, "/opt/Foo").unwrap();
+        assert_eq!(open_in_slicer_blocking(&db, doc, TargetOs::Linux, &l, &meta, &launcher), Err(REPICK_FOO.into()));
+        let fs = Fs::new(&[(doc, Ok(FILE)), ("/opt/Foo", Ok(DIR))]);
+        assert_eq!(open_in_slicer_blocking(&db, doc, TargetOs::Linux, &l, &|p| fs.meta(p), &launcher), Err("Couldn't use Foo right now.".into()));
+        assert_eq!(launcher.calls(), 0);
+    }
+
+    #[test]
+    fn custom_checks_document_before_program() {
+        let (db, _) = temp_db("custom_order");
+        let l = loc();
+        let doc = "/x/Boat/boat.3mf";
+        set_slicer_blocking(&db, "custom", TargetOs::Linux, &l, &|_| Ok(EXEC)).unwrap();
+        crate::index::write_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY, "/opt/Foo").unwrap();
+        let fs = Fs::new(&[("/opt/Foo", Ok(EXEC))]);
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        // With the settings table gone, any read of the slicer choice or the program fails, so a
+        // document error can only win if the document gate ran before every setting read.
+        db.0.lock().unwrap().execute("DROP TABLE settings", []).unwrap();
+        assert!(read_slicer(&db.0.lock().unwrap()).is_err());
+        // Not an indexed document.
+        assert_eq!(open_in_slicer_blocking(&db, "/x/not-indexed", TargetOs::Linux, &l, &|p| fs.meta(p), &launcher), Err(NOT_INDEXED.into()));
+        // Indexed, but the file is gone from disk: only the document is stat'ed.
+        assert_eq!(open_in_slicer_blocking(&db, doc, TargetOs::Linux, &l, &|p| fs.meta(p), &launcher), Err(FILE_GONE.into()));
+        assert_eq!(fs.calls.borrow().as_slice(), &[PathBuf::from(doc)]);
+        assert_eq!(launcher.calls(), 0);
+    }
+
+    #[test]
+    fn slicer_role_uses_its_own_key() {
+        let (db, _) = temp_db("slicer_role");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/CAD").unwrap();
+        let picker = FakePicker(Some(PathBuf::from("/opt/Foo")));
+        let meta = |_: &Path| { assert!(db.0.try_lock().is_ok()); Ok(EXEC) };
+        let c = pick_program_blocking(&db, "slicer", TargetOs::Linux, &picker, &meta).unwrap().unwrap();
+        assert_eq!((c.role.as_str(), c.name.as_str(), c.path.as_str(), c.found), ("slicer", "Foo", "/opt/Foo", true));
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), SLICER_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/Foo"));
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/CAD"));
+        // Cancel keeps the row; an invalid pick does not replace it; clear empties only this role.
+        assert_eq!(pick_program_blocking(&db, "slicer", TargetOs::Linux, &FakePicker(None), &meta), Ok(None));
+        assert_eq!(pick_program_blocking(&db, "slicer", TargetOs::Linux, &picker, &|_| Ok(FILE)), Err("Couldn't use Foo right now.".into()));
+        assert_eq!(program_choice_blocking(&db, "slicer", TargetOs::Linux, &meta).unwrap(), Some(c));
+        clear_program_blocking(&db, "slicer").unwrap();
+        assert_eq!(program_choice_blocking(&db, "slicer", TargetOs::Linux, &meta).unwrap(), None);
+        assert_eq!(program_choice_blocking(&db, "cad", TargetOs::Linux, &meta).unwrap().map(|c| c.path), Some("/opt/CAD".to_string()));
     }
 
     struct FakePicker(Option<PathBuf>);
@@ -1611,8 +1813,9 @@ mod tests {
     fn invalid_role_rejected() {
         assert!(role_key("solidcraft").is_err());
         assert!(role_key("").is_err());
-        assert!(role_key("slicer").is_err());
+        assert!(role_key("Slicer").is_err());
         assert_eq!(role_key("cad"), Ok(CAD_PROGRAM_KEY));
+        assert_eq!(role_key("slicer"), Ok(SLICER_PROGRAM_KEY));
     }
 
     #[test]
@@ -1732,7 +1935,7 @@ mod tests {
         let (db, _) = temp_db("r1_role");
         crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/old").unwrap();
         let picker = CountingPicker(std::cell::Cell::new(0));
-        for role in ["slicer", "solidcraft"] {
+        for role in ["Slicer", "solidcraft"] {
             assert_eq!(pick_program_blocking(&db, role, TargetOs::Linux, &picker, &|_| Ok(EXEC)), Err("Unknown program role.".into()));
             assert_eq!(picker.0.get(), 0);
             assert_eq!(clear_program_blocking(&db, role), Err("Unknown program role.".into()));

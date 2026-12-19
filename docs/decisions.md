@@ -92,6 +92,12 @@ wiring and native platform behavior also require rendered/live checks.
 **Affects:** `src-tauri/src/launch.rs`, `src-tauri/src/index.rs`,
 `src/screens/Detail.tsx`, `src/screens/Settings.tsx`, `src/data/dataset.ts`.
 
+**Custom program:** Another slicer is chosen with the native picker, never typed.
+It uses the same validation, storage, status and launch-time revalidation, and
+launch path as the CAD program: the picked path is stored as chosen, and the
+indexed document is passed as one operand. There is no command line; a free-text
+command and whitespace splitting were rejected.
+
 ## 2026-12-12 — Keep print status separately and read project plates on demand
 
 **Decision:** Store per-model print status separately by model ID, preserving it
