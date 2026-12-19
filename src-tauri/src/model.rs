@@ -50,6 +50,19 @@ pub struct PlatesResult {
     pub previews_skipped: bool,
 }
 
+/// What `slicer_status` / `set_slicer` return: the chosen slicer and whether it was found.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlicerStatus {
+    /// The stored choice: `bambu` or `orca`.
+    pub app: String,
+    /// Display name, e.g. "OrcaSlicer".
+    pub name: String,
+    pub found: bool,
+    /// Why it isn't usable (not found / couldn't be checked); None when found.
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Creator {
     pub id: String,

@@ -2116,7 +2116,7 @@ fn write_plate_printed(conn: &Connection, path: &str, plate: u32, printed: bool)
 
 /// The file must be one Trove indexed — plate commands never read or write state for
 /// an arbitrary path from the webview.
-fn require_indexed_file(conn: &Connection, path: &str) -> Result<(), String> {
+pub(crate) fn require_indexed_file(conn: &Connection, path: &str) -> Result<(), String> {
     let known: bool = conn
         .query_row("SELECT 1 FROM files WHERE path=?1 LIMIT 1", params![path], |_| Ok(true))
         .optional()
@@ -2698,23 +2698,42 @@ pub fn search_model_ids(db: State<Db>, query: String) -> Result<Vec<String>, Str
     search_model_ids_ranked(&conn, query.trim().to_lowercase().as_str()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn get_setting(db: State<Db>, key: String) -> Result<Option<String>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+pub(crate) fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| r.get::<_, String>(0))
         .optional()
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn set_setting(db: State<Db>, key: String, value: String) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+/// The unguarded writer, for the commands that own a reserved key. The webview's generic
+/// `set_setting` goes through `write_setting_checked` instead.
+pub(crate) fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     conn.execute(
         "INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
         params![key, value],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Keys that hold a program choice are written only by the commands that validate them
+/// (`launch::RESERVED_KEYS`), never through the generic setter.
+fn write_setting_checked(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    if crate::launch::RESERVED_KEYS.contains(&key) {
+        return Err("This setting is managed by Trove.".into());
+    }
+    write_setting(conn, key, value)
+}
+
+#[tauri::command]
+pub fn get_setting(db: State<Db>, key: String) -> Result<Option<String>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    read_setting(&conn, &key)
+}
+
+#[tauri::command]
+pub fn set_setting(db: State<Db>, key: String, value: String) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    write_setting_checked(&conn, &key, &value)
 }
 
 #[cfg(test)]
@@ -4296,6 +4315,29 @@ mod tests {
         }
         assert_eq!(check_plate_write(&conn, "/x/Boat/other.3mf", 1), Err("That file isn't in the index.".to_string()));
         drop(conn);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reserved_keys_refused() {
+        let root = std::env::temp_dir().join(format!("trove_test_reserved_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let conn = crate::db::open(&root.join("test.db")).unwrap();
+        for key in ["slicer_app", "cad_program", "slicer_program"] {
+            assert_eq!(
+                write_setting_checked(&conn, key, "/evil/program"),
+                Err("This setting is managed by Trove.".to_string()),
+                "{key}"
+            );
+            assert_eq!(read_setting(&conn, key), Ok(None), "{key} must stay unwritten");
+        }
+        // Other keys, including quickfind's, still go through the generic setter.
+        assert!(write_setting_checked(&conn, "quickfind_shortcut", "Alt+Space").is_ok());
+        assert_eq!(read_setting(&conn, "quickfind_shortcut"), Ok(Some("Alt+Space".to_string())));
+        // The owning commands use the unguarded writer.
+        assert!(write_setting(&conn, "slicer_app", "orca").is_ok());
+        assert_eq!(read_setting(&conn, "slicer_app"), Ok(Some("orca".to_string())));
         let _ = fs::remove_dir_all(&root);
     }
 }

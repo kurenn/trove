@@ -2,6 +2,7 @@
 
 mod db;
 mod index;
+mod launch;
 mod model;
 mod plates;
 mod quickfind;
@@ -122,6 +123,9 @@ pub fn run() {
             index::search_model_ids,
             index::get_setting,
             index::set_setting,
+            launch::slicer_status,
+            launch::set_slicer,
+            launch::open_in_slicer,
             quickfind::get_quickfind_shortcut,
             quickfind::set_quickfind_shortcut,
             quickfind::hide_launcher,
