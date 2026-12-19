@@ -1,14 +1,14 @@
-// Trove — hand an indexed document to a slicer.
+// Trove — hand an indexed document to a slicer or chosen CAD program.
 //
-// The webview can ask Trove to start exactly one program from a fixed table, resolved by a
-// filesystem probe and launched by its resolved path, with exactly one operand: an indexed,
+// The webview can request a fixed-table slicer or a program chosen in the native picker.
+// Trove validates and launches the resolved or chosen path with exactly one operand: an indexed,
 // fully qualified, present regular file. Never a shell. Never on the main thread. macOS goes
 // through the pinned opener plugin (`open <doc> -a <bundle>`); Linux and Windows go through
 // one reaper-owned direct spawn. The library is never written: the document is passed as a
 // path and nothing here opens it for writing.
 
 use crate::db::Db;
-use crate::model::SlicerStatus;
+use crate::model::{ProgramChoice, SlicerStatus};
 use rusqlite::Connection;
 use std::ffi::OsString;
 use std::io;
@@ -87,7 +87,6 @@ fn file_name_of(path: &str, os: TargetOs) -> String {
 }
 
 /// The file stem with `.app` / `.exe` stripped: `OrcaSlicer.app` → "OrcaSlicer".
-#[allow(dead_code)] // used by the program-choice commands
 pub fn display_name(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let lower = name.to_ascii_lowercase();
@@ -631,7 +630,6 @@ pub fn check_document(
 }
 
 /// Why a stored program path is no longer usable (U3 maps these to copy).
-#[allow(dead_code)] // used by the program-choice commands
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProgramError {
     /// Not there any more.
@@ -643,7 +641,6 @@ pub enum ProgramError {
 /// Launch-time check of a picked program: fully qualified for `os`, present, and of the
 /// right type for `os` (macOS `.app` directory; Linux regular file with an execute bit;
 /// Windows regular `.exe` file).
-#[allow(dead_code)] // used by the program-choice commands
 pub fn validate_program(path: &str, os: TargetOs, meta: MetaFn) -> Result<(), ProgramError> {
     qualified_path(path, os).map_err(|_| ProgramError::Unusable)?;
     let p = Path::new(path);
@@ -794,6 +791,92 @@ pub async fn open_in_slicer(app: tauri::AppHandle, path: String) -> Result<(), S
         open_in_slicer_blocking(&db, &path, TargetOs::current(), &Locations::from_env(), &probe::meta, &launcher)
     })
     .await
+}
+
+// ── Native program choices ───────────────────────────────────────────────────
+
+const ROLES: &[(&str, &str)] = &[("cad", CAD_PROGRAM_KEY)];
+fn role_key(role: &str) -> Result<&'static str, String> {
+    ROLES.iter().find(|(r, _)| *r == role).map(|(_, k)| *k).ok_or_else(|| "Unknown program role.".to_string())
+}
+
+pub trait Picker {
+    fn pick(&self, os: TargetOs) -> Result<Option<PathBuf>, String>;
+}
+struct NativePicker { app: tauri::AppHandle }
+impl Picker for NativePicker {
+    fn pick(&self, os: TargetOs) -> Result<Option<PathBuf>, String> {
+        use tauri_plugin_dialog::DialogExt;
+        let dialog = self.app.dialog().file().set_title("Choose a program");
+        let dialog = match os {
+            TargetOs::MacOs => dialog.add_filter("Applications", &["app"]),
+            TargetOs::Windows => dialog.add_filter("Programs", &["exe"]),
+            TargetOs::Linux => dialog,
+        };
+        // dialog 2.7.1 lib.rs:658-680 and desktop.rs:142-152; fs 2.5.1 file_path.rs:54-58.
+        // A11: if L6 fails, try the Rust-side blocking_pick_folder fallback before stopping.
+        dialog.blocking_pick_file().map(|p| p.into_path().map_err(|_| "Couldn't read the chosen program's path.".to_string())).transpose()
+    }
+}
+fn program_reason(name: &str, error: ProgramError) -> String {
+    match error {
+        ProgramError::Missing => format!("{name} isn't where it was when you chose it. Choose it again in Settings → Libraries."),
+        ProgramError::Unusable => format!("Couldn't use {name} right now."),
+    }
+}
+fn choice(role: &str, path: &str, os: TargetOs, meta: MetaFn) -> ProgramChoice {
+    let name = display_name(Path::new(path));
+    let reason = validate_program(path, os, meta).err().map(|e| program_reason(&name, e));
+    ProgramChoice { role: role.into(), name, path: path.into(), found: reason.is_none(), reason }
+}
+fn program_choice_blocking(db: &Db, role: &str, os: TargetOs, meta: MetaFn) -> Result<Option<ProgramChoice>, String> {
+    let key = role_key(role)?;
+    let path = { let conn = db.0.lock().map_err(|e| e.to_string())?; crate::index::read_setting(&conn, key)? };
+    Ok(path.filter(|s| !s.is_empty()).map(|p| choice(role, &p, os, meta)))
+}
+fn pick_program_blocking(db: &Db, role: &str, os: TargetOs, picker: &dyn Picker, meta: MetaFn) -> Result<Option<ProgramChoice>, String> {
+    let key = role_key(role)?;
+    let Some(path) = picker.pick(os)? else { return Ok(None) };
+    let path = path.to_str().ok_or_else(|| "Couldn't read the chosen program's path.".to_string())?;
+    let selected = choice(role, path, os, meta);
+    if let Some(reason) = &selected.reason { return Err(reason.clone()); }
+    { let conn = db.0.lock().map_err(|e| e.to_string())?; crate::index::write_setting(&conn, key, path)?; }
+    Ok(Some(selected))
+}
+fn clear_program_blocking(db: &Db, role: &str) -> Result<(), String> {
+    let key = role_key(role)?;
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    // The existing setting API has no delete operation; empty means no choice.
+    crate::index::write_setting(&conn, key, "")
+}
+fn open_in_cad_blocking(db: &Db, doc: &str, os: TargetOs, meta: MetaFn, launcher: &dyn Launcher) -> Result<(), String> {
+    check_document(doc, os, &|d| {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        crate::index::require_indexed_file(&conn, d)
+    }, meta)?;
+    let selected = program_choice_blocking(db, "cad", os, meta)?.ok_or_else(|| "No CAD program is chosen. Choose one in Settings → Libraries.".to_string())?;
+    if let Some(reason) = selected.reason { return Err(reason); }
+    let candidate = Candidate { path: PathBuf::from(&selected.path), kind: if os == TargetOs::MacOs { CandidateKind::AppBundle } else { CandidateKind::Executable } };
+    hand_off(&candidate, &selected.name, doc, os, launcher)
+}
+
+#[tauri::command]
+pub async fn program_choice(app: tauri::AppHandle, role: String) -> Result<Option<ProgramChoice>, String> {
+    blocking(move || program_choice_blocking(&app.state::<Db>(), &role, TargetOs::current(), &probe::meta)).await
+}
+#[tauri::command]
+pub async fn pick_program(app: tauri::AppHandle, role: String) -> Result<Option<ProgramChoice>, String> {
+    // Reject unknown roles before dispatch; the worker also checks before opening the dialog.
+    role_key(&role)?;
+    blocking(move || pick_program_blocking(&app.state::<Db>(), &role, TargetOs::current(), &NativePicker { app: app.clone() }, &probe::meta)).await
+}
+#[tauri::command]
+pub async fn clear_program(app: tauri::AppHandle, role: String) -> Result<(), String> {
+    blocking(move || clear_program_blocking(&app.state::<Db>(), &role)).await
+}
+#[tauri::command]
+pub async fn open_in_cad(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    blocking(move || open_in_cad_blocking(&app.state::<Db>(), &path, TargetOs::current(), &probe::meta, &AppLauncher { app: app.clone() })).await
 }
 
 #[cfg(test)]
@@ -1218,6 +1301,16 @@ mod tests {
         assert_eq!(build(TargetOs::Linux, &e).flatpak_roots, vec![PathBuf::from("/var/lib/flatpak")]);
     }
 
+    #[test]
+    fn windows_x86_root_case_insensitive_dedupe() {
+        let get = |key: &str| match key {
+            "ProgramFiles" => Some(OsString::from("C:\\Program Files")),
+            "ProgramFiles(x86)" => Some(OsString::from("c:\\program files")),
+            _ => None,
+        };
+        assert_eq!(Locations::from_env_with(TargetOs::Windows, &get).program_files, vec![PathBuf::from("C:\\Program Files")]);
+    }
+
     // ── plans ──
 
     #[test]
@@ -1507,6 +1600,194 @@ mod tests {
         let s = slicer_status_blocking(&db, TargetOs::Linux, &l, &|p| present.meta(p)).unwrap();
         assert_eq!(s.app, "orca");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct FakePicker(Option<PathBuf>);
+    impl Picker for FakePicker {
+        fn pick(&self, _: TargetOs) -> Result<Option<PathBuf>, String> { Ok(self.0.clone()) }
+    }
+
+    #[test]
+    fn invalid_role_rejected() {
+        assert!(role_key("solidcraft").is_err());
+        assert!(role_key("").is_err());
+        assert!(role_key("slicer").is_err());
+        assert_eq!(role_key("cad"), Ok(CAD_PROGRAM_KEY));
+    }
+
+    #[test]
+    fn pick_cancel_returns_none_and_keeps_row() {
+        let (db, _) = temp_db("pick_cancel");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/old").unwrap();
+        let result = pick_program_blocking(&db, "cad", TargetOs::Linux, &FakePicker(None), &|_| Ok(EXEC)).unwrap();
+        assert_eq!(result, None);
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/old"));
+    }
+
+    #[test]
+    fn pick_and_clear_program() {
+        let (db, _) = temp_db("pick_clear");
+        let picker = FakePicker(Some(PathBuf::from("/opt/./My CAD")));
+        let meta = |_: &Path| { assert!(db.0.try_lock().is_ok()); Ok(EXEC) };
+        let c = pick_program_blocking(&db, "cad", TargetOs::Linux, &picker, &meta).unwrap().unwrap();
+        assert_eq!(c.path, "/opt/./My CAD");
+        assert_eq!(c.name, "My CAD");
+        assert!(c.found);
+        assert_eq!(program_choice_blocking(&db, "cad", TargetOs::Linux, &meta).unwrap(), Some(c));
+        clear_program_blocking(&db, "cad").unwrap();
+        assert_eq!(program_choice_blocking(&db, "cad", TargetOs::Linux, &meta).unwrap(), None);
+    }
+
+    #[test]
+    fn relaunch_revalidates() {
+        let (db, _) = temp_db("cad_revalidate");
+        let doc = "/x/Boat/boat.3mf";
+        let program = "/opt/CAD";
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, program).unwrap();
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        for (entry, expected) in [(Err(io::ErrorKind::NotFound), "CAD isn't where it was when you chose it. Choose it again in Settings → Libraries."), (Ok(DIR), "Couldn't use CAD right now.")] {
+            let fs = Fs::new(&[(doc, Ok(FILE)), (program, entry)]);
+            let meta = |p: &Path| { assert!(db.0.try_lock().is_ok()); fs.meta(p) };
+            assert_eq!(open_in_cad_blocking(&db, doc, TargetOs::Linux, &meta, &launcher), Err(expected.to_string()));
+            assert_eq!(launcher.calls(), 0);
+            assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some(program));
+            let c = program_choice_blocking(&db, "cad", TargetOs::Linux, &meta).unwrap().unwrap();
+            assert!(!c.found);
+            assert_eq!(c.reason.as_deref(), Some(expected));
+        }
+        let fs = Fs::new(&[(doc, Ok(FILE)), (program, Ok(EXEC))]);
+        assert_eq!(open_in_cad_blocking(&db, "/x/not-indexed", TargetOs::Linux, &|p| fs.meta(p), &launcher), Err(NOT_INDEXED.into()));
+        assert_eq!(open_in_cad_blocking(&db, doc, TargetOs::Linux, &|p| fs.meta(p), &launcher), Ok(()));
+        assert_eq!(os_strs(&launcher.start_calls.borrow()[0].argv()), [program, doc]);
+    }
+
+    #[test]
+    fn invalid_pick_does_not_replace_saved_path() {
+        let (db, _) = temp_db("pick_bad");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/old").unwrap();
+        let picker = FakePicker(Some(PathBuf::from("/opt/not-executable")));
+        assert_eq!(pick_program_blocking(&db, "cad", TargetOs::Linux, &picker, &|_| Ok(FILE)), Err("Couldn't use not-executable right now.".into()));
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/old"));
+    }
+
+    #[test]
+    fn cad_macos_handoff_uses_selected_bundle() {
+        let (db, _) = temp_db("cad_mac");
+        let doc = "/x/Boat/boat.3mf";
+        let program = "/Applications/Foo.app";
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, program).unwrap();
+        let fs = Fs::new(&[(doc, Ok(FILE)), (program, Ok(DIR))]);
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        assert_eq!(open_in_cad_blocking(&db, doc, TargetOs::MacOs, &|p| fs.meta(p), &launcher), Ok(()));
+        assert_eq!(launcher.mac_calls.borrow().as_slice(), [(doc.to_string(), PathBuf::from(program))]);
+        assert!(launcher.start_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn picked_program_validation_macos_windows() {
+        let fs = Fs::new(&[("/A/Foo.app", Ok(DIR)), ("/A/Bad.app", Ok(FILE)), ("/A/test.exe", Ok(FILE)), ("C:\\A\\Tool.EXE", Ok(FILE)), ("C:\\A\\Dir.exe", Ok(DIR)), ("C:\\A\\bad.bat", Ok(FILE))]);
+        let m = |p: &Path| fs.meta(p);
+        assert_eq!(validate_program("/A/Foo.app", TargetOs::MacOs, &m), Ok(()));
+        assert_eq!(validate_program("/A/Bad.app", TargetOs::MacOs, &m), Err(ProgramError::Unusable));
+        assert_eq!(validate_program("/A/test.exe", TargetOs::MacOs, &m), Err(ProgramError::Unusable));
+        assert_eq!(validate_program("C:\\A\\Tool.EXE", TargetOs::Windows, &m), Ok(()));
+        assert_eq!(validate_program("C:\\A\\Dir.exe", TargetOs::Windows, &m), Err(ProgramError::Unusable));
+        assert_eq!(validate_program("C:\\A\\bad.bat", TargetOs::Windows, &m), Err(ProgramError::Unusable));
+    }
+
+    struct LockPicker<'a>(&'a Db, Option<PathBuf>);
+    impl Picker for LockPicker<'_> {
+        fn pick(&self, _: TargetOs) -> Result<Option<PathBuf>, String> {
+            assert!(self.0.0.try_lock().is_ok(), "DB lock held across the dialog");
+            Ok(self.1.clone())
+        }
+    }
+
+    struct CountingPicker(std::cell::Cell<usize>);
+    impl Picker for CountingPicker {
+        fn pick(&self, _: TargetOs) -> Result<Option<PathBuf>, String> {
+            self.0.set(self.0.get() + 1);
+            Ok(Some(PathBuf::from("/opt/CAD")))
+        }
+    }
+
+    struct ErrorPicker;
+    impl Picker for ErrorPicker {
+        fn pick(&self, _: TargetOs) -> Result<Option<PathBuf>, String> {
+            Err("Couldn't read the chosen program's path.".into())
+        }
+    }
+
+    #[test]
+    fn picker_runs_outside_db_lock() {
+        let (db, _) = temp_db("r1_lock");
+        let p = LockPicker(&db, Some(PathBuf::from("/opt/CAD")));
+        assert!(pick_program_blocking(&db, "cad", TargetOs::Linux, &p, &|_| Ok(EXEC)).unwrap().is_some());
+        let p = LockPicker(&db, None);
+        assert_eq!(pick_program_blocking(&db, "cad", TargetOs::Linux, &p, &|_| Ok(EXEC)), Ok(None));
+    }
+
+    #[test]
+    fn bad_roles_never_reach_picker_or_setting() {
+        let (db, _) = temp_db("r1_role");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/old").unwrap();
+        let picker = CountingPicker(std::cell::Cell::new(0));
+        for role in ["slicer", "solidcraft"] {
+            assert_eq!(pick_program_blocking(&db, role, TargetOs::Linux, &picker, &|_| Ok(EXEC)), Err("Unknown program role.".into()));
+            assert_eq!(picker.0.get(), 0);
+            assert_eq!(clear_program_blocking(&db, role), Err("Unknown program role.".into()));
+            assert_eq!(program_choice_blocking(&db, role, TargetOs::Linux, &|_| Ok(EXEC)), Err("Unknown program role.".into()));
+            assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/old"));
+        }
+    }
+
+    #[test]
+    fn picker_error_does_not_replace_saved_path() {
+        let (db, _) = temp_db("r1_perr");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/old").unwrap();
+        assert_eq!(pick_program_blocking(&db, "cad", TargetOs::Linux, &ErrorPicker, &|_| Ok(EXEC)), Err("Couldn't read the chosen program's path.".into()));
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/old"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_pick_does_not_replace_saved_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let (db, _) = temp_db("r1_nonutf8");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/old").unwrap();
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/caf\xff"));
+        assert_eq!(pick_program_blocking(&db, "cad", TargetOs::Linux, &FakePicker(Some(bad)), &|_| Ok(EXEC)), Err("Couldn't read the chosen program's path.".into()));
+        assert_eq!(crate::index::read_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY).unwrap().as_deref(), Some("/opt/old"));
+    }
+
+    #[test]
+    fn cad_checks_document_before_program() {
+        let (db, _) = temp_db("r1_order");
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/CAD").unwrap();
+        let fs = Fs::new(&[]);
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        assert_eq!(open_in_cad_blocking(&db, "/x/not-indexed", TargetOs::Linux, &|p| fs.meta(p), &launcher), Err(NOT_INDEXED.into()));
+        assert!(fs.calls.borrow().is_empty());
+        assert_eq!(launcher.calls(), 0);
+        // A read of settings now fails, making the ordering observable independently
+        // of metadata: the document gate must still return NOT_INDEXED first.
+        db.0.lock().unwrap().execute("DROP TABLE settings", []).unwrap();
+        assert_eq!(open_in_cad_blocking(&db, "/x/not-indexed", TargetOs::Linux, &|p| fs.meta(p), &launcher), Err(NOT_INDEXED.into()));
+        assert!(fs.calls.borrow().is_empty());
+        assert_eq!(launcher.calls(), 0);
+    }
+
+    #[test]
+    fn cad_cleared_program_does_not_validate_or_launch() {
+        let (db, _) = temp_db("r1_cleared");
+        let doc = "/x/Boat/boat.3mf";
+        crate::index::write_setting(&db.0.lock().unwrap(), CAD_PROGRAM_KEY, "/opt/CAD").unwrap();
+        clear_program_blocking(&db, "cad").unwrap();
+        let fs = Fs::new(&[(doc, Ok(FILE))]);
+        let launcher = FakeLauncher::new(Outcome::Ok, Outcome::Ok);
+        assert_eq!(open_in_cad_blocking(&db, doc, TargetOs::Linux, &|p| fs.meta(p), &launcher), Err("No CAD program is chosen. Choose one in Settings → Libraries.".into()));
+        assert_eq!(launcher.calls(), 0);
+        assert_eq!(fs.calls.borrow().as_slice(), &[PathBuf::from(doc)]);
     }
 
     // ── reaper ──

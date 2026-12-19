@@ -63,6 +63,17 @@ pub struct SlicerStatus {
     pub reason: Option<String>,
 }
 
+/// A program chosen in the native picker and its current availability.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramChoice {
+    pub role: String,
+    pub name: String,
+    pub path: String,
+    pub found: bool,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Creator {
     pub id: String,
