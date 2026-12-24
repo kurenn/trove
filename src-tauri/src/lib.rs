@@ -5,6 +5,7 @@ mod index;
 mod model;
 mod plates;
 mod quickfind;
+mod search;
 mod thumbgen;
 mod watch;
 
