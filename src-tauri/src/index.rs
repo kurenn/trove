@@ -4,6 +4,7 @@
 use crate::db::Db;
 use crate::model::*;
 use crate::plates;
+use crate::search_index::SearchIndex;
 use crate::thumbgen;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -1009,22 +1010,30 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
 
 /// Deletion reconcile used by `do_scan`: remove every `models` row of this library
 /// whose id was not seen on disk, and return how many were removed. Runs under the
-/// caller's single DB lock; errors are swallowed as before. `print_status` rows are
-/// deliberately left alone (see `write_print_status`).
-fn reconcile_removed(conn: &Connection, lib_id: &str, seen: &HashSet<String>) -> u32 {
+/// caller's single DB lock, as one commit: search reads on its own connection and
+/// must not see half a prune. The first error rolls everything back; the next scan
+/// retries. `print_status` rows are deliberately left alone (see `write_print_status`).
+fn reconcile_removed(conn: &Connection, lib_id: &str, seen: &HashSet<String>) -> rusqlite::Result<u32> {
+    let tx = conn.unchecked_transaction()?;
+    let ids: Vec<String> = tx
+        .prepare("SELECT id FROM models WHERE library_id=?1")?
+        .query_map(params![lib_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut removed = 0u32;
-    let stale: Vec<String> = conn
-        .prepare("SELECT id FROM models WHERE library_id=?1")
-        .and_then(|mut st| {
-            st.query_map(params![lib_id], |r| r.get::<_, String>(0))
-                .map(|rows| rows.flatten().filter(|id| !seen.contains(id)).collect())
-        })
-        .unwrap_or_default();
-    for id in &stale {
-        let _ = conn.execute("DELETE FROM models WHERE id=?1", params![id]);
+    for id in ids.iter().filter(|id| !seen.contains(*id)) {
+        tx.execute("DELETE FROM models WHERE id=?1", params![id])?;
         removed += 1;
     }
-    removed
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// `rebuild_fts` as one commit, so that Quick Find's own connection never sees the
+/// index between the delete and the inserts.
+fn rebuild_fts_atomic(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    rebuild_fts(&tx)?;
+    tx.commit()
 }
 
 /// Background-safe INCREMENTAL scan. Two-phase: walk the whole tree with NO DB lock
@@ -1140,12 +1149,15 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     // Reconcile deletions: any DB model for this library not seen on disk is gone.
     let mut removed = 0u32;
     if let Ok(conn) = db.0.lock() {
-        removed = reconcile_removed(&conn, lib_id, &seen);
+        match reconcile_removed(&conn, lib_id, &seen) {
+            Ok(n) => removed = n,
+            Err(e) => eprintln!("[scan] {lib_id}: couldn't remove vanished models: {e}"),
+        }
     }
 
     // Rebuild the Quick Find FTS index from the freshly-updated base tables.
     if let Ok(conn) = db.0.lock() {
-        let _ = rebuild_fts(&conn);
+        let _ = rebuild_fts_atomic(&conn);
     }
 
     let total = seen.len() as u32;
@@ -1509,6 +1521,7 @@ fn remember_name(conn: &Connection, kind: &str, id: &str, name: &str) -> rusqlit
     Ok(())
 }
 
+// `search_index::load_entries` applies this same precedence; change both together.
 fn lookup_name(conn: &Connection, kind: &str, id: &str) -> String {
     // A user rename wins over the auto-derived name (and over a rescan rewriting it).
     if let Ok(n) = conn.query_row(
@@ -2486,82 +2499,70 @@ fn fts_query(q: &str) -> String {
     }
 }
 
-/// Run a `search_fts` MATCH query, best match first, and return raw
-/// `(kind, ref_id)` rows. Shared by `quick_search` and `search_model_ids` —
-/// both need the same ranked (kind, ref_id) stream, just resolved into
-/// different shapes for their own callers.
-///
-/// `ref_id` is an untyped FTS5 `UNINDEXED` column: it's stored as whatever
-/// value was inserted (`rebuild_fts`) — a `models.id` TEXT for 'folder' rows,
-/// a `files.id` INTEGER for 'file' rows. Reading it with rusqlite's typed
-/// `get::<_, String>` does NOT coerce an INTEGER-stored value to text the way
-/// the raw SQLite C API's `sqlite3_column_text()` would — rusqlite's
-/// `ValueRef::as_str()` errors on a non-Text storage class — so a naive
-/// `SELECT ref_id` would make query_map return Err for every 'file' row, and
-/// `.flatten()` silently drops those: FTS file-name matches would vanish
-/// from every search, with no error surfaced anywhere. `CAST(ref_id AS TEXT)`
-/// forces the SQL-level conversion so both kinds always come back as an
-/// actual TEXT value. (Caught by index.rs test `search_model_ids_finds_by_file_name_only`,
-/// which is what this file-only-match path looks like without the cast.)
-///
-/// ORDER BY rank = FTS5's built-in bm25() relevance, best match first.
-/// Verified against this trigram table (see test `fts_rank_orders_by_relevance`,
-/// and scratch checks against a realistic set of rows) that bm25 behaves
-/// sensibly here even though the "terms" it scores are trigrams, not words:
-/// bm25 normalizes by document length, so among rows that all satisfy the
-/// AND'd phrases, one whose indexed text (name + folder path + tags) is short
-/// and mostly-the-match ranks above one where the same words are buried in a
-/// long path — a reasonable proxy for "prefer the model's own name over a
-/// deep path match" given `search_fts` stores one combined text blob per row
-/// (`rebuild_fts`) rather than separate name/path columns.
-fn fts_match_rows(conn: &Connection, q: &str, limit: u32) -> rusqlite::Result<Vec<(String, String)>> {
-    let m = fts_query(q);
-    let mut st = conn.prepare("SELECT kind, CAST(ref_id AS TEXT) FROM search_fts WHERE search_fts MATCH ?1 ORDER BY rank LIMIT ?2")?;
-    let rows = st.query_map(params![m, limit], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    Ok(rows.flatten().collect())
+// Why async + spawn_blocking: Tauri v2 runs a synchronous command on the main thread, and a
+// search can wait for the snapshot to be rebuilt. Neither search command takes `Db`: both
+// read through `SearchIndex`, so they don't queue behind a scan's writes either.
+#[tauri::command]
+pub async fn quick_search(app: tauri::AppHandle, query: String) -> Result<QuickResults, String> {
+    tauri::async_runtime::spawn_blocking(move || quick_search_in(&app.state::<SearchIndex>(), &query))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub fn quick_search(db: State<Db>, query: String) -> Result<QuickResults, String> {
+/// Quick Find's two lists. Folders are the top of the model ranking; files are literal
+/// matches only, so a typo never opens a guessed file. All rows are read in one read
+/// transaction.
+fn quick_search_in(index: &SearchIndex, query: &str) -> Result<QuickResults, String> {
     let q = query.trim().to_lowercase();
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let mut files: Vec<QuickFile> = Vec::new();
-    let mut folders: Vec<QuickFolder> = Vec::new();
-    if q.is_empty() {
-        // Empty query → a few recent STL files + recent folders (the launcher's
-        // resting state).
-        collect_quick_files(&conn, None, &mut files).map_err(|e| e.to_string())?;
-        collect_quick_folders(&conn, None, &mut folders).map_err(|e| e.to_string())?;
-        return Ok(QuickResults { files, folders });
+    // Trigram FTS needs ≥3 chars. Below that it's LIKE, or with nothing typed a few recent
+    // files and folders (the launcher's resting state); neither builds a snapshot.
+    if q.chars().count() < 3 {
+        let like = (!q.is_empty()).then(|| format!("%{q}%"));
+        return index.read(false, |_, conn| {
+            let mut files: Vec<QuickFile> = Vec::new();
+            let mut folders: Vec<QuickFolder> = Vec::new();
+            collect_quick_files(conn, like.as_deref(), &mut files)?;
+            collect_quick_folders(conn, like.as_deref(), &mut folders)?;
+            Ok(QuickResults { files, folders })
+        });
     }
-    // Trigram FTS needs ≥3 chars; fall back to LIKE for short queries.
-    let use_fts = q.chars().count() >= 3;
-    if use_fts {
-        let mut fids: Vec<i64> = Vec::new();
-        let mut mids: Vec<String> = Vec::new();
-        // 200 stays as the cap — Quick Find only ever shows the top 7 files +
-        // 5 folders, and now that the best matches sort first (see
-        // `fts_match_rows`), 200 is just headroom, not the thing that decides
-        // which model shows up.
-        for (kind, ref_id) in fts_match_rows(&conn, &q, 200).map_err(|e| e.to_string())? {
-            if kind == "file" {
-                if let Ok(id) = ref_id.parse::<i64>() { fids.push(id); }
-            } else {
-                mids.push(ref_id);
-            }
+    index.read(true, |snap, conn| {
+        // Ten ids for five places: a model can vanish between ranking and reading.
+        let hits = snap.map(|s| s.rank(&q, 10)).unwrap_or_default();
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.id).collect();
+        // A broken file index must not cost the folders.
+        let file_ids = quick_file_ids(conn, &q).unwrap_or_else(|e| {
+            eprintln!("[quickfind] file search failed: {e}");
+            Vec::new()
+        });
+        let mut files: Vec<QuickFile> = Vec::new();
+        for id in file_ids {
+            if let Some(f) = quick_file_by_id(conn, id).optional()? { files.push(f); }
         }
-        for id in fids.iter().take(7) {
-            if let Ok(f) = quick_file_by_id(&conn, *id) { files.push(f); }
-        }
-        for id in mids.iter().take(5) {
-            if let Ok(f) = quick_folder_by_id(&conn, id) { folders.push(f); }
-        }
-    } else {
-        let like = format!("%{q}%");
-        collect_quick_files(&conn, Some(&like), &mut files).map_err(|e| e.to_string())?;
-        collect_quick_folders(&conn, Some(&like), &mut folders).map_err(|e| e.to_string())?;
+        Ok(QuickResults { files, folders: quick_folders(conn, &ids)? })
+    })
+}
+
+/// Ids of the seven best files whose name matches `q` literally, best match first (FTS5's
+/// bm25 `rank`). Kind and liveness are filtered before the limit: folder rows, and rows of
+/// files that are gone (an eject doesn't rebuild the FTS table), must not take up places.
+fn quick_file_ids(conn: &Connection, q: &str) -> rusqlite::Result<Vec<i64>> {
+    let mut st = conn.prepare(
+        "SELECT f.id FROM search_fts JOIN files f ON f.id = search_fts.ref_id JOIN models m ON m.id = f.model_id
+         WHERE search_fts MATCH ?1 AND search_fts.kind = 'file' ORDER BY search_fts.rank LIMIT 7",
+    )?;
+    let ids = st.query_map(params![fts_query(q)], |r| r.get(0))?.collect();
+    ids
+}
+
+/// The first five of `ids` that still have a model row, in order.
+fn quick_folders(conn: &Connection, ids: &[&str]) -> rusqlite::Result<Vec<QuickFolder>> {
+    let mut folders = Vec::new();
+    for id in ids {
+        if folders.len() == 5 { break; }
+        if let Some(f) = quick_folder_by_id(conn, id).optional()? { folders.push(f); }
     }
-    Ok(QuickResults { files, folders })
+    Ok(folders)
 }
 
 fn quick_file_by_id(conn: &Connection, id: i64) -> rusqlite::Result<QuickFile> {
@@ -2585,9 +2586,9 @@ fn quick_folder_by_id(conn: &Connection, id: &str) -> rusqlite::Result<QuickFold
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
     let mut tst = conn.prepare("SELECT tag FROM tags WHERE model_id=?1 ORDER BY tag LIMIT 6")?;
-    let tags: Vec<String> = tst.query_map(params![mid], |r| r.get(0))?.filter_map(|t| t.ok()).collect();
+    let tags: Vec<String> = tst.query_map(params![mid], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut fst = conn.prepare("SELECT type FROM files WHERE model_id=?1 AND is_part=1")?;
-    let mut file_types: Vec<String> = fst.query_map(params![mid], |r| r.get::<_, String>(0))?.filter_map(|t| t.ok()).collect();
+    let mut file_types: Vec<String> = fst.query_map(params![mid], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     file_types.sort();
     file_types.dedup();
     let files = conn.query_row("SELECT COUNT(*) FROM files WHERE model_id=?1", params![mid], |r| r.get::<_, i64>(0))? as u32;
@@ -2603,12 +2604,12 @@ fn collect_quick_files(conn: &Connection, like: Option<&str>, out: &mut Vec<Quic
     };
     let mut st = conn.prepare(sql)?;
     let ids: Vec<i64> = if let Some(l) = like {
-        st.query_map(params![l], |r| r.get(0))?.filter_map(|x| x.ok()).collect()
+        st.query_map(params![l], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     } else {
-        st.query_map([], |r| r.get(0))?.filter_map(|x| x.ok()).collect()
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in ids {
-        if let Ok(f) = quick_file_by_id(conn, id) { out.push(f); }
+        if let Some(f) = quick_file_by_id(conn, id).optional()? { out.push(f); }
     }
     Ok(())
 }
@@ -2622,80 +2623,48 @@ fn collect_quick_folders(conn: &Connection, like: Option<&str>, out: &mut Vec<Qu
     };
     let mut st = conn.prepare(sql)?;
     let ids: Vec<String> = if let Some(l) = like {
-        st.query_map(params![l], |r| r.get(0))?.filter_map(|x| x.ok()).collect()
+        st.query_map(params![l], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     } else {
-        st.query_map([], |r| r.get(0))?.filter_map(|x| x.ok()).collect()
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in ids {
-        if let Ok(f) = quick_folder_by_id(conn, &id) { out.push(f); }
+        if let Some(f) = quick_folder_by_id(conn, &id).optional()? { out.push(f); }
     }
     Ok(())
 }
 
 /// Model ids matching `query`, ranked best-first, for the Library/Search/
 /// Collections screens (`applyFilters` in src/data/dataset.ts). Unlike
-/// `quick_search` (which returns display-ready rows split into a files list +
-/// a folders list for the launcher's two preview sections), this needs a
-/// single ordered list of model ids: the grid already holds the full slim
-/// `Model` records client-side (see `build_dataset`, which sends
-/// `files: Vec::new()`), it just can't search filenames locally because that
-/// field never ships in the slim payload. Routing filename search through
-/// this existing FTS index — instead of shipping every filename to the
-/// client — is what keeps the slim-payload perf work (v2.1.0) intact.
+/// `quick_search` (display-ready rows for the launcher), the grid needs only an
+/// ordered list of ids: it already holds the slim `Model` records client-side (see
+/// `build_dataset`, which sends `files: Vec::new()`), so it can't search file names
+/// locally — and shipping every file name to the client would undo the slim-payload
+/// perf work (v2.1.0).
 ///
-/// Reuses `search_fts`/`fts_query` exactly as `quick_search` does. `kind='file'`
-/// rows carry a `files.id`, resolved to its owning model below; `kind='folder'`
-/// rows already carry the model id directly. A model can surface via both its
-/// own folder-name hit and 1+ file-name hits, so ids are deduped, keeping each
-/// id's FIRST (best-ranked, since rows arrive `ORDER BY rank`) position.
+/// The ranking is `Snapshot::rank` (search.rs), the same one Quick Find takes its
+/// folders from: name matches first, file names, folders, tags, creator and
+/// collection behind them, one entry per model.
 ///
-/// Trigram FTS can't represent a word under 3 chars at all (see `fts_query`'s
-/// doc comment) — below that, `fts_query`'s own fallback phrase still can't
-/// tokenize and the query would just come back empty. The frontend therefore
-/// only calls this once the (trimmed) query is >=3 chars — the same `use_fts`
-/// threshold `quick_search` uses — and falls back to its existing client-side
-/// substring search (which still covers name/tags/creator/collection/folder,
-/// just not filenames) below that. The early return here is a defensive
-/// mirror of that same gate, not a path the UI is expected to hit.
+/// The frontend only calls this once the (trimmed) query is >=3 chars, and filters
+/// client-side below that; the early return is a defensive mirror of the same gate.
 ///
-/// Caps: reads up to 1000 ranked FTS rows — 5x `quick_search`'s 200, which
-/// only needs to fill a 7-file + 5-folder launcher preview; here every match
-/// feeds the grid, and dedup needs enough raw material to still reach a good
-/// count of unique models even when many hits collapse onto the same handful
-/// of models. The deduped result is capped at 500 unique ids: comfortably
-/// above the grid's own `>150 cards` virtualization threshold, so a query
-/// broad enough to still exceed it is better narrowed by the user than paged
-/// through — and it bounds this command's work independent of library size.
-fn search_model_ids_ranked(conn: &Connection, q: &str) -> rusqlite::Result<Vec<String>> {
+/// Capped at 500 ids, comfortably above the grid's own `>150 cards` virtualization
+/// threshold: a query broad enough to exceed it is better narrowed than paged.
+fn search_model_ids_ranked(index: &SearchIndex, q: &str) -> Result<Vec<String>, String> {
     if q.chars().count() < 3 {
         return Ok(Vec::new());
     }
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut ids: Vec<String> = Vec::new();
-    for (kind, ref_id) in fts_match_rows(conn, q, 1000)? {
-        let mid = if kind == "file" {
-            ref_id.parse::<i64>().ok().and_then(|fid| {
-                conn.query_row("SELECT model_id FROM files WHERE id=?1", params![fid], |r| r.get::<_, String>(0)).ok()
-            })
-        } else {
-            Some(ref_id)
-        };
-        if let Some(mid) = mid {
-            if seen.insert(mid.clone()) {
-                ids.push(mid);
-                if ids.len() >= 500 {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(ids)
+    let snap = index.snapshot()?;
+    Ok(snap.rank(q, 500).into_iter().map(|hit| hit.id.to_owned()).collect())
 }
 
 #[tauri::command]
-pub fn search_model_ids(db: State<Db>, query: String) -> Result<Vec<String>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    search_model_ids_ranked(&conn, query.trim().to_lowercase().as_str()).map_err(|e| e.to_string())
+pub async fn search_model_ids(app: tauri::AppHandle, query: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        search_model_ids_ranked(&app.state::<SearchIndex>(), query.trim().to_lowercase().as_str())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3377,7 +3346,7 @@ mod tests {
 
         // The live deletion reconcile, with a `seen` set that no longer has "m_gone".
         let seen: HashSet<String> = ["m_kept".to_string()].into_iter().collect();
-        assert_eq!(reconcile_removed(&conn, "lib", &seen), 1);
+        assert_eq!(reconcile_removed(&conn, "lib", &seen).unwrap(), 1);
 
         let models: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE id='m_gone'", [], |r| r.get(0)).unwrap();
         assert_eq!(models, 0, "the vanished model row is removed");
@@ -3774,80 +3743,372 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // ── search: one ranking, read through `SearchIndex` ──────────────────────
+
+    /// A temp directory removed on drop, so a failing test leaves nothing behind.
+    struct TempRoot(PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A file-backed database with one library rooted in its own temp directory.
+    /// `SearchIndex` reads through a second connection, so it can't be in memory.
+    fn search_fixture(test: &str) -> (TempRoot, Connection, SearchIndex) {
+        let root = TempRoot(std::env::temp_dir().join(format!("trove_{test}_{}", std::process::id())));
+        let _ = fs::remove_dir_all(&root.0);
+        fs::create_dir_all(&root.0).unwrap();
+        let path = root.0.join("search.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.0.to_string_lossy()],
+        )
+        .unwrap();
+        (root, conn, SearchIndex::new(path))
+    }
+
+    /// A model row whose folder is `folder` under the library root.
+    fn add_model(conn: &Connection, root: &TempRoot, id: &str, name: &str, added: &str, folder: &str) {
+        conn.execute(
+            "INSERT INTO models (id,library_id,name,folder,added) VALUES (?1,'lib',?2,?3,?4)",
+            params![id, name, root.0.join(folder).to_string_lossy(), added],
+        )
+        .unwrap();
+    }
+
+    fn add_file(conn: &Connection, model_id: &str, name: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO files (model_id,name,type,path,is_part) VALUES (?1,?2,'stl',?2,1)",
+            params![model_id, name],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
     #[test]
     fn search_model_ids_finds_by_file_name_only() {
-        let root = std::env::temp_dir().join(format!("trove_smi_file_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let (dir, mut conn, index) = search_fixture("search_model_ids_finds_by_file_name_only");
         // Neither the model's own leaf folder nor any ancestor contains the query
         // word — only the file name does. This is the exact gap the Library
         // screen's client-side substring search can't cover on real (slim) data.
-        touch(&root.join("Assorted/Bits/gronkulator.stl"), 64);
-
-        let mut conn = crate::db::open(&root.join("smi.db")).unwrap();
-        conn.execute(
-            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
-            params![root.to_string_lossy()],
-        ).unwrap();
-        persist_scan(&mut conn, "lib", &root).unwrap();
-        rebuild_fts(&conn).unwrap();
+        touch(&dir.0.join("Assorted/Bits/gronkulator.stl"), 64);
+        touch(&dir.0.join("Greeble Labs/Koi Flexi/koi_flexi.stl"), 64);
+        persist_scan(&mut conn, "lib", &dir.0).unwrap();
 
         let expected: String = conn
             .query_row("SELECT model_id FROM files WHERE name='gronkulator.stl'", [], |r| r.get(0))
             .unwrap();
 
-        let ids = search_model_ids_ranked(&conn, "gronkulator").unwrap();
-        assert_eq!(ids, vec![expected], "expected the file's owning model, got {ids:?}");
-
-        let _ = fs::remove_dir_all(&root);
+        let ids = search_model_ids_ranked(&index, "gronkulator").unwrap();
+        assert_eq!(ids, vec![expected], "[file-name] expected the file's owning model, got {ids:?}");
+        assert!(search_model_ids_ranked(&index, "ko").unwrap().is_empty(), "[floor] two characters");
+        assert!(!search_model_ids_ranked(&index, "koi").unwrap().is_empty(), "[floor/control] three characters");
     }
 
     #[test]
     fn search_model_ids_dedupes_multiple_file_hits_on_the_same_model() {
-        let root = std::env::temp_dir().join(format!("trove_smi_dedup_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        // Two files in the SAME model both match "dragon" — the model must
-        // appear exactly once in the result, not twice.
-        touch(&root.join("Creatures/Wyrm/dragon_head.stl"), 64);
-        touch(&root.join("Creatures/Wyrm/dragon_body.stl"), 64);
-
-        let mut conn = crate::db::open(&root.join("smi.db")).unwrap();
-        conn.execute(
-            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
-            params![root.to_string_lossy()],
-        ).unwrap();
-        let (models, _files) = persist_scan(&mut conn, "lib", &root).unwrap();
-        assert_eq!(models, 1, "both files should group into one model");
-        rebuild_fts(&conn).unwrap();
+        let (dir, mut conn, index) = search_fixture("search_model_ids_dedupes_multiple_file_hits_on_the_same_model");
+        // Three files in the SAME model match "dragon" — the model must appear
+        // exactly once in the result.
+        touch(&dir.0.join("Creatures/Wyrm/dragon_head.stl"), 64);
+        touch(&dir.0.join("Creatures/Wyrm/dragon_body.stl"), 64);
+        touch(&dir.0.join("Creatures/Wyrm/dragon_tail.stl"), 64);
+        let (models, _files) = persist_scan(&mut conn, "lib", &dir.0).unwrap();
+        assert_eq!(models, 1, "[dedupe/premise] the files should group into one model");
 
         let expected: String = conn.query_row("SELECT id FROM models LIMIT 1", [], |r| r.get(0)).unwrap();
 
-        let ids = search_model_ids_ranked(&conn, "dragon").unwrap();
-        assert_eq!(ids, vec![expected], "expected exactly one (deduped) id, got {ids:?}");
-
-        let _ = fs::remove_dir_all(&root);
+        let ids = search_model_ids_ranked(&index, "dragon").unwrap();
+        assert_eq!(ids, vec![expected], "[dedupe] expected exactly one id, got {ids:?}");
     }
 
     #[test]
     fn search_model_ids_preserves_rank_order() {
-        let root = std::env::temp_dir().join(format!("trove_smi_rank_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let conn = crate::db::open(&root.join("smi.db")).unwrap();
-        // Same short-vs-padded-long setup as `fts_rank_orders_by_relevance`: the
-        // best (rank-ordered) match must come first even though it was inserted
-        // — and so would sort first by rowid — last.
-        conn.execute(
-            "INSERT INTO search_fts (kind, ref_id, text) VALUES
-             ('folder','weak','Deeply Nested Container Folder With Many Extra Descriptive Words batman helmet padding padding padding padding'),
-             ('folder','strong','Batman Helmet')",
-            [],
-        ).unwrap();
+        let (dir, conn, index) = search_fixture("search_model_ids_preserves_rank_order");
+        // Inserted and dated oldest-first from the best match down, so neither
+        // newest-first nor last-inserted order gives the answer.
+        add_model(&conn, &dir, "exact", "Batman Helmet", "2020-01-01", "one");
+        add_model(&conn, &dir, "prefix", "Batman Helmet Stand", "2021-01-01", "two");
+        add_model(&conn, &dir, "file", "Desk Stand", "2022-01-01", "three");
+        add_file(&conn, "file", "batman_helmet.stl");
 
-        let ids = search_model_ids_ranked(&conn, "batman helmet").unwrap();
-        assert_eq!(ids, vec!["strong".to_string(), "weak".to_string()],
-            "expected rank order (best match first), got {ids:?}");
+        let ids = search_model_ids_ranked(&index, "batman helmet").unwrap();
+        assert_eq!(ids, ["exact", "prefix", "file"], "[order] expected best match first");
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn quick_find_folders_follow_the_model_ranking() {
+        let (dir, conn, index) = search_fixture("quick_find_folders_follow_the_model_ranking");
+        // Long folder paths make every 'folder' FTS row rank below the short file rows.
+        let shelf = "Assorted desk accessories and spare parts kept for later";
+        let models = [
+            ("gizmo", "Gizmo", "2019-01-01"),
+            ("holder", "Gizmo Holder", "2021-01-01"),
+            ("big", "Big Gizmo", "2022-01-01"),
+            ("alpha", "Widget Alpha", "2023-01-01"),
+            ("beta", "Widget Beta", "2024-01-01"),
+            ("gamma", "Widget Gamma", "2025-01-01"),
+        ];
+        for (id, name, added) in models {
+            add_model(&conn, &dir, id, name, added, &format!("{shelf}/{name}"));
+        }
+        for i in 0..250 {
+            add_file(&conn, models[1 + i % 5].0, &format!("gizmo_{i}.stl"));
+        }
+        rebuild_fts(&conn).unwrap();
+
+        let kinds: Vec<String> = conn
+            .prepare("SELECT kind FROM search_fts WHERE search_fts MATCH ?1 ORDER BY rank")
+            .unwrap()
+            .query_map(params![fts_query("gizmo")], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // The three models with "gizmo" in their own text have folder rows too.
+        let files = kinds.iter().filter(|k| *k == "file").count();
+        assert_eq!((files, kinds.len() - files), (250, 3), "[folders/rows] premise");
+        assert!(
+            kinds.iter().take(200).all(|k| k == "file"),
+            "[folders/premise] the first 200 rows by rank must hold no folder row"
+        );
+
+        let ranked = search_model_ids_ranked(&index, "gizmo").unwrap();
+        assert_eq!(ranked.len(), 6, "[folders/matches] {ranked:?}");
+        let folders: Vec<String> =
+            quick_search_in(&index, "gizmo").unwrap().folders.into_iter().map(|f| f.id).collect();
+        assert_eq!(folders.len(), 5, "[folders/five] {folders:?}");
+        assert_eq!(folders, ranked[..5], "[folders/ranking]");
+        assert_eq!(folders[0], "gizmo", "[folders/exact first]");
+    }
+
+    #[test]
+    fn quick_folders_keeps_the_first_five_that_exist() {
+        let (dir, conn, _index) = search_fixture("quick_folders_keeps_the_first_five_that_exist");
+        // The 1st, 3rd and 4th have no row.
+        let ids = ["gone-a", "z9", "gone-b", "gone-c", "b2", "y8", "c3", "x7", "d4", "e5"];
+        for id in ids.iter().filter(|id| !id.starts_with("gone")) {
+            add_model(&conn, &dir, id, id, "", id);
+        }
+        let gone: i64 = conn
+            .query_row("SELECT COUNT(*) FROM models WHERE id LIKE 'gone%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gone, 0, "[exist/premise]");
+
+        let found: Vec<String> = quick_folders(&conn, &ids).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(found, ["z9", "b2", "y8", "c3", "x7"], "[exist/five]");
+    }
+
+    #[test]
+    fn quick_file_ids_filters_before_the_limit() {
+        let (dir, conn, _index) = search_fixture("quick_file_ids_filters_before_the_limit");
+        add_model(&conn, &dir, "one", "Carrier", "", "Carrier");
+        let index_row = |kind: &str, ref_id: rusqlite::types::Value, text: &str| {
+            conn.execute(
+                "INSERT INTO search_fts (kind, ref_id, text) VALUES (?1,?2,?3)",
+                params![kind, ref_id, text],
+            )
+            .unwrap();
+        };
+        // Long names, so these rank below the short rows added beside them.
+        let live_file = |token: &str, i: usize| {
+            let name = format!("{token}_for_the_left_hand_side_of_the_workshop_shelf_{i}.stl");
+            let id = add_file(&conn, "one", &name);
+            index_row("file", id.into(), &name);
+            id
+        };
+
+        // (a) Eight short folder rows outrank two live file rows.
+        let live: Vec<i64> = (0..2).map(|i| live_file("gizmo", i)).collect();
+        for i in 0..8 {
+            index_row("folder", format!("m{i}").into(), "gizmo");
+        }
+        let kinds: Vec<String> = conn
+            .prepare("SELECT kind FROM search_fts WHERE search_fts MATCH ?1 ORDER BY rank LIMIT 7")
+            .unwrap()
+            .query_map(params![fts_query("gizmo")], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kinds, ["folder"; 7], "[files/kind premise]");
+        let mut found = quick_file_ids(&conn, "gizmo").unwrap();
+        found.sort();
+        assert_eq!(found, live, "[files/kind]");
+
+        // (b) 250 file rows whose `files` row is gone outrank seven live ones.
+        let live: Vec<i64> = (0..7).map(|i| live_file("widget", i)).collect();
+        for i in 0..250i64 {
+            index_row("file", (100_000 + i).into(), "widget.stl");
+        }
+        let top: (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(f.id) FROM (
+                     SELECT ref_id FROM search_fts WHERE search_fts MATCH ?1 AND kind='file'
+                     ORDER BY rank LIMIT 200) s
+                 LEFT JOIN files f ON f.id = s.ref_id",
+                params![fts_query("widget")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(top, (200, 0), "[files/live premise]");
+        let mut found = quick_file_ids(&conn, "widget").unwrap();
+        found.sort();
+        assert_eq!(found, live, "[files/live]");
+    }
+
+    #[test]
+    fn quick_find_files_stay_literal() {
+        let (dir, conn, index) = search_fixture("quick_find_files_stay_literal");
+        add_model(&conn, &dir, "helmet", "Batman Helmet", "", "Batman Helmet");
+        add_file(&conn, "helmet", "batman_helmet.stl");
+        rebuild_fts(&conn).unwrap();
+
+        let file: &[&str] = &["batman_helmet.stl"];
+        let folder: &[&str] = &["Batman Helmet"];
+        for (case, query, files, folders) in [
+            ("typo", "batmn helmet", &[][..], folder),
+            ("control", "batman helmet", file, folder),
+            // Under three characters: the LIKE path, then the launcher's resting state.
+            ("short", "ba", file, folder),
+            ("resting", "", file, folder),
+        ] {
+            let found = quick_search_in(&index, query).unwrap();
+            let names: Vec<&str> = found.files.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, files, "[literal/{case} files]");
+            let names: Vec<&str> = found.folders.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, folders, "[literal/{case} folders]");
+        }
+    }
+
+    #[test]
+    fn quick_find_survives_a_failed_file_query() {
+        let (dir, conn, index) = search_fixture("quick_find_survives_a_failed_file_query");
+        add_model(&conn, &dir, "helmet", "Batman Helmet", "", "Batman Helmet");
+        add_file(&conn, "helmet", "batman_helmet.stl");
+        rebuild_fts(&conn).unwrap();
+        let shape = || quick_search_in(&index, "batman").map(|r| (r.files.len(), r.folders.len()));
+        assert_eq!(shape(), Ok((1, 1)), "[survives/control]");
+
+        conn.execute("DROP TABLE search_fts", []).unwrap();
+        assert_eq!(shape(), Ok((0, 1)), "[survives/files]");
+
+        conn.execute("DROP TABLE tags", []).unwrap();
+        assert!(shape().is_err(), "[survives/request]");
+        assert!(quick_folders(&conn, &["helmet"]).is_err(), "[survives/lookup]");
+
+        // Only the file-id query may fail softly: a file it finds whose row can't be read
+        // fails the request. The snapshot load doesn't read `path`, so it still succeeds.
+        let (dir, conn, index) = search_fixture("quick_find_survives_a_failed_file_query_row");
+        add_model(&conn, &dir, "helmet", "Batman Helmet", "", "Batman Helmet");
+        let file = add_file(&conn, "helmet", "batman_helmet.stl");
+        rebuild_fts(&conn).unwrap();
+        conn.execute("UPDATE files SET path = x'ff'", []).unwrap();
+        let kind: String = conn
+            .query_row("SELECT typeof(path) FROM files WHERE id=?1", params![file], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "blob", "[survives/file row premise]");
+        assert!(index.snapshot().is_ok(), "[survives/file row snapshot]");
+        assert_eq!(quick_file_ids(&conn, "batman"), Ok(vec![file]), "[survives/file row id]");
+        assert!(quick_search_in(&index, "batman").is_err(), "[survives/file row]");
+    }
+
+    #[test]
+    fn scan_writes_reach_search_without_a_rebuild_call() {
+        let (dir, conn, index) = search_fixture("scan_writes_reach_search_without_a_rebuild_call");
+        let db = Mutex::new(conn);
+        let found = |q: &str| search_model_ids_ranked(&index, q).unwrap();
+        let folder = dir.0.join("Greeble Labs/Gronkulator");
+        let record = || {
+            let path = folder.join("gronkulator.stl").to_string_lossy().to_string();
+            let file = ScannedFile { name: "gronkulator.stl".into(), ext: "stl".into(), size: 1, path };
+            compute_record(&dir.0, &folder, 0, vec![file])
+        };
+        let ModelRecord { id, creator_slug, .. } = record();
+        let counters = Cell::new((0, 0));
+
+        assert!(found("gronkulator").is_empty(), "[scan/absent]");
+        flush_batch(&db, "lib", &mut vec![record()], &counters);
+        assert_eq!(found("gronkulator"), [id.clone()], "[scan/batch]");
+
+        assert!(found("zebramaker").is_empty(), "[scan/rename before]");
+        set_name_override(&db.lock().unwrap(), "creator", &creator_slug, "Zebramaker").unwrap();
+        assert_eq!(found("zebramaker"), [id.clone()], "[scan/rename]");
+
+        assert_eq!(found("gronkulator"), [id.clone()], "[scan/prune before]");
+        let removed = reconcile_removed(&db.lock().unwrap(), "lib", &HashSet::new());
+        assert_eq!(removed, Ok(1), "[scan/prune count]");
+        assert!(found("gronkulator").is_empty(), "[scan/prune]");
+
+        // Adding the folder again replaces the library row, as `add_library` does.
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'scanning','now')",
+                params![dir.0.to_string_lossy()],
+            )
+            .unwrap();
+        flush_batch(&db, "lib", &mut vec![record()], &counters);
+        assert_eq!(found("gronkulator"), [id.clone()], "[scan/eject before]");
+        db.lock().unwrap().execute("DELETE FROM libraries WHERE id=?1", params!["lib"]).unwrap();
+        assert!(found("gronkulator").is_empty(), "[scan/eject]");
+    }
+
+    #[test]
+    fn prune_is_one_commit() {
+        let (dir, conn, _index) = search_fixture("prune_is_one_commit");
+        for id in ["first", "second", "third"] {
+            add_model(&conn, &dir, id, id, "", id);
+        }
+        // The prune deletes in the order of its own SELECT.
+        let order: Vec<String> = conn
+            .prepare("SELECT id FROM models WHERE library_id=?1")
+            .unwrap()
+            .query_map(params!["lib"], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(order, ["first", "second", "third"], "[prune/order]");
+        conn.execute_batch(
+            "CREATE TRIGGER block_second BEFORE DELETE ON models WHEN OLD.id='second'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        let count = || -> i64 { conn.query_row("SELECT COUNT(*) FROM models", [], |r| r.get(0)).unwrap() };
+
+        let failed = reconcile_removed(&conn, "lib", &HashSet::new());
+        assert_eq!(count(), 3, "[prune/all remain]");
+        assert!(failed.is_err(), "[prune/error] {failed:?}");
+
+        conn.execute("DROP TRIGGER block_second", []).unwrap();
+        assert_eq!(reconcile_removed(&conn, "lib", &HashSet::new()), Ok(3), "[prune/retry]");
+        assert_eq!(count(), 0, "[prune/gone]");
+    }
+
+    #[test]
+    fn fts_rebuild_keeps_old_rows_when_it_fails_half_way() {
+        let (dir, conn, _index) = search_fixture("fts_rebuild_keeps_old_rows_when_it_fails_half_way");
+        add_model(&conn, &dir, "one", "Carrier", "", "Carrier");
+        add_file(&conn, "one", "gizmo.stl");
+        rebuild_fts(&conn).unwrap();
+        let hits = |q: &str| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM search_fts WHERE search_fts MATCH ?1", params![fts_query(q)], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((hits("gizmo"), hits("widget")), (1, 0), "[fts/seeded]");
+
+        conn.execute("UPDATE files SET name='widget.stl'", []).unwrap();
+        // The folder insert, the third statement, reads `tags`.
+        conn.execute("DROP TABLE tags", []).unwrap();
+        assert!(rebuild_fts_atomic(&conn).is_err(), "[fts/error]");
+        assert_eq!(hits("gizmo"), 1, "[fts/old token]");
+        assert_eq!(hits("widget"), 0, "[fts/new token]");
+
+        conn.execute_batch("CREATE TABLE tags(model_id TEXT NOT NULL, tag TEXT NOT NULL, UNIQUE(model_id, tag));")
+            .unwrap();
+        rebuild_fts_atomic(&conn).unwrap();
+        assert_eq!((hits("gizmo"), hits("widget")), (0, 1), "[fts/rebuilt]");
     }
 
     #[test]
