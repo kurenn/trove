@@ -22,6 +22,38 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-24 — Rank models in memory by name; use FTS for Quick Find files
+
+**Decision:** Keep one search entry per model and rank name matches first. Literal
+matches use the query's significant terms within one model; a gated name-only
+pass can allow one edit. A separate read-only connection reuses a snapshot when
+its check began after the search arrived, or when `PRAGMA data_version` is
+unchanged. For searches of at least three characters, Quick Find file results
+still use literal FTS matching. This widens "A multi-word query is
+AND-of-quoted-words" (2026-08-31) from one row to one model for model results;
+file results keep the old rule. It also keeps the library-relative path rule
+from "FTS rows index the library-relative path" (2026-08-31) for the snapshot.
+**Because:** An exact name ranked 141st of 251 behind file rows. Hyphens,
+joined words and a wrong letter could hide a name. A writer can forget an
+invalidation call, leaving stale results. Rebuilding for every search can pile
+up while previews are written.
+**Rejected:** A model-level FTS table needs a schema and version change and
+still needs a re-ranker. OR-joining loses precision. Per-writer invalidation
+can be missed; `update_hook` reports only its own connection's writes, so it too
+would have to be wired into the writer side. Fuzzy paths and files could return
+unintended matches; always-on fuzzy matching adds noise. Serving an old snapshot
+during a rebuild can miss committed changes. A content fingerprint adds work to
+avoid rebuilds. Shorter names first within a tier put more targets in the top
+five in two measured sets (201 against 193 of 300, and 284 against 262 of 495),
+but moved the reported target from first to twenty-first in two prefix sets.
+**Unsure about:** Lock fairness under bursts: the wait, including the pause a
+search can meet while previews are written, is measured, not proven. Memory at
+ten times the library size, whether near matches need a label, and the read-only
+open on Windows remain open.
+**Affects:** `search.rs::Snapshot::rank`, `search_index.rs::SearchIndex`,
+`index.rs::search_model_ids`, `index.rs::quick_search`,
+`index.rs::reconcile_removed`, `index.rs::rebuild_fts_atomic`, `index.rs::do_scan`.
+
 ## 2026-12-12 — Keep print status separately and read project plates on demand
 
 **Decision:** Store per-model print status separately by model ID, preserving it

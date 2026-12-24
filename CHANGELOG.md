@@ -9,6 +9,8 @@ The section for each version becomes that version's GitHub release notes.
 - **See and tick off project plates.** Open a Bambu Studio or OrcaSlicer 3MF project to see its build plates and previews, and mark each plate printed. Trove notes when it cannot show every plate or preview.
 
 ### Fixed
+- **Search puts matching names first.** From three characters on, the library and Cmd-K rank models with a matching name ahead of models found only through a file or folder. Quick Find uses the same order for its folder results.
+- **Small typing differences are less likely to hide a model.** Search can match hyphens, joined words and many accented letters. When few names match, it can also find a name with one wrong, missing, extra or swapped letter. For this, a lone word needs four letters or more; with just four, the first three must be right. No reindex is needed.
 - **STEP files load again.** The STEP loader couldn't find its WebAssembly module, so "View in 3D" on a STEP file always fell back to the placeholder.
 - **"Similar models" means similar.** It counted the format tag every model carries (`3mf`), so it listed four arbitrary models. It now matches on words in the name, descriptive tags and the collection, and hides itself when nothing matches. The small cards are equal-sized and show file facts instead of an empty "· g".
 - **3D view: a way back, and no more empty stage.** When a preview picture is available, *Picture* returns to it from the 3D view. Files that parse without a 3D model, including some sliced print jobs (`.gcode.3mf`), show the picture with an explanation instead of an empty stage; without a picture, they show an error.
