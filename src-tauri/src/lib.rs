@@ -6,6 +6,7 @@ mod model;
 mod plates;
 mod quickfind;
 mod search;
+mod search_index;
 mod thumbgen;
 mod watch;
 
