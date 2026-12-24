@@ -5,6 +5,8 @@ mod index;
 mod model;
 mod plates;
 mod quickfind;
+mod search;
+mod search_index;
 mod thumbgen;
 mod watch;
 
@@ -63,6 +65,16 @@ pub fn run() {
                     index::migrate_fts_if_stale(&conn);
                 }
             }
+
+            // Search reads through its own connection (see `search_index`). Build the
+            // first snapshot off the main thread, so the first keystroke needn't wait.
+            app.manage(search_index::SearchIndex::new(dir.join("trove.db")));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                if let Err(e) = handle.state::<search_index::SearchIndex>().snapshot() {
+                    eprintln!("[search] warm-up failed: {e}");
+                }
+            });
 
             // File-watching: debouncer thread + watcher registry, then start
             // watchers for libraries that already have watch enabled.
