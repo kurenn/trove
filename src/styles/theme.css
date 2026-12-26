@@ -3,7 +3,7 @@
      data-theme   = light | dark
      data-direction = hearth | workshop | studio | bloom
      data-density = comfy | compact
-   Inline vars (set from Tweaks): --accent, --accent-ink, --accent-soft, --radius-mul
+   Inline vars (set from Tweaks): --accent, --accent-ink, --radius-mul
 */
 
 /* ===== Fonts ===== */
@@ -59,6 +59,7 @@
   --surface: #221d16;
   --surface-2: #2a2319;
   --surface-3: #342b20;
+  --accent-soft: color-mix(in srgb, var(--accent) 20%, var(--surface));
   --ink: #f4ece0;
   --ink-2: #c4b6a3;
   --ink-3: #8c7d6a;
