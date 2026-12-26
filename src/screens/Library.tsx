@@ -3,15 +3,16 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../components/Icons";
 import { FiltersPanel, Toolbar } from "../components/filters";
-import { ModelResults } from "../components/cards";
+import { SearchGrid } from "../components/SearchGrid";
 import { useDataset, applyFilters, printStatusLabel } from "../data/dataset";
 import { DEFAULT_FILTERS } from "../data/types";
 import { useApp } from "../lib/store";
+import { searchView } from "../lib/search";
 import type { Filters, Model } from "../data/types";
 
 export function LibraryScreen() {
   const query = useApp((s) => s.query);
-  const searchIds = useApp((s) => s.searchIds);
+  const settled = useApp((s) => s.settled);
   const fav = useApp((s) => s.fav);
   const onFav = useApp((s) => s.toggleFav);
   const nav = useApp((s) => s.nav);
@@ -21,9 +22,11 @@ export function LibraryScreen() {
   const [f, setF] = useState<Filters>(DEFAULT_FILTERS);
   const [showFilters, setShowFilters] = useState(true);
   // Memoized so an O(n) scan + sort over the whole library only re-runs when the
-  // dataset, query, filters, or backend search results actually change — not on
-  // every unrelated re-render.
-  const results = useMemo(() => applyFilters(S.MODELS, query, f, searchIds), [S.MODELS, query, f, searchIds]);
+  // dataset, filters, or the settled search actually change — not on every
+  // unrelated re-render. The list is computed from the settled search, never from
+  // the text in the box.
+  const search = searchView(query, settled);
+  const results = useMemo(() => applyFilters(S.MODELS, search.listQuery, f, search.listIds), [S.MODELS, f, settled]);
   const onOpen = (m: Model) => nav({ name: "model", id: m.id });
 
   const activePills: [keyof Filters, string | boolean, string][] = [
@@ -78,9 +81,9 @@ export function LibraryScreen() {
       {showFilters
         ? <div className="with-filters">
             <FiltersPanel f={f} setF={setF} models={S.MODELS} />
-            <ModelResults models={results} view={view} onOpen={onOpen} fav={fav} onFav={onFav} />
+            <SearchGrid search={search} models={results} view={view} onOpen={onOpen} fav={fav} onFav={onFav} />
           </div>
-        : <ModelResults models={results} view={view} onOpen={onOpen} fav={fav} onFav={onFav} />}
+        : <SearchGrid search={search} models={results} view={view} onOpen={onOpen} fav={fav} onFav={onFav} />}
       </>
       )}
     </div>
