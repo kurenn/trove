@@ -33,8 +33,10 @@ export interface WindowRange {
 export function computeWindow(i: WindowInput): WindowRange {
   if (i.rowH <= 0 || i.cols <= 0) return { start: 0, end: 0, padTop: 0, rows: 0 };
   const rows = Math.ceil(i.itemCount / i.cols);
-  const startRow = Math.max(0, Math.floor(i.viewTop / i.rowH) - i.overscanRows);
   const visRows = Math.ceil(i.viewportH / i.rowH) + i.overscanRows * 2;
+  // The offset can still point past the end of a list that just shrank. The upper
+  // bound keeps the slice on the last screenful instead of an empty range.
+  const startRow = Math.min(Math.max(0, rows - visRows), Math.max(0, Math.floor(i.viewTop / i.rowH) - i.overscanRows));
   const start = startRow * i.cols;
   const end = Math.min(i.itemCount, (startRow + visRows) * i.cols);
   return { start, end, padTop: startRow * i.rowH, rows };
