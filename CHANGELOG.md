@@ -9,6 +9,10 @@ The section for each version becomes that version's GitHub release notes.
 - **See and tick off project plates.** Open a Bambu Studio or OrcaSlicer 3MF project to see its build plates and previews, and mark each plate printed. Trove notes when it cannot show every plate or preview.
 
 ### Fixed
+- **Old results can't be opened as new ones.** While a new search runs, the previous results stay on screen, dimmed, and cannot be opened. No temporary list in another order appears while you wait. In the library and on the Search screen, the results for new text start at the top of the list.
+- **Enter opens the right thing.** In Cmd-K, Enter in the search box while a search runs opens its first result when the answer arrives, if you haven't moved on and the search succeeds. In Quick Find, Enter does nothing until results are ready, and Enter on Copy path or Reveal presses that button. Holding Enter no longer repeats an action. In Quick Find, Tab moves from the text box to the highlighted result's buttons.
+- **A failed search is labelled.** If a search for new text fails, the main window says so and shows matches by name, tag, creator, collection or folder. Quick Find says so and shows no results.
+- If a list gets shorter and you were scrolled past its new end, the grid shows the end of the new list.
 - **Search puts matching names first.** From three characters on, the library and Cmd-K rank models with a matching name ahead of models found only through a file or folder. Quick Find uses the same order for its folder results.
 - **Small typing differences are less likely to hide a model.** Search can match hyphens, joined words and many accented letters. When few names match, it can also find a name with one wrong, missing, extra or swapped letter. For this, a lone word needs four letters or more; with just four, the first three must be right. No reindex is needed.
 - **STEP files load again.** The STEP loader couldn't find its WebAssembly module, so "View in 3D" on a STEP file always fell back to the placeholder.
