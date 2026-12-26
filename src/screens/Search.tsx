@@ -3,15 +3,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon, Tag } from "../components/Icons";
 import { FiltersPanel, Toolbar } from "../components/filters";
-import { ModelResults } from "../components/cards";
+import { SearchGrid } from "../components/SearchGrid";
 import { useDataset, applyFilters } from "../data/dataset";
 import { DEFAULT_FILTERS } from "../data/types";
 import { useApp } from "../lib/store";
+import { searchView } from "../lib/search";
 import type { Filters, Model, Route } from "../data/types";
 
 export function SearchScreen({ route }: { route: Extract<Route, { name: "search" }> }) {
   const query = useApp((s) => s.query);
-  const searchIds = useApp((s) => s.searchIds);
+  const settled = useApp((s) => s.settled);
   const setQuery = useApp((s) => s.setQuery);
   const fav = useApp((s) => s.fav);
   const onFav = useApp((s) => s.toggleFav);
@@ -29,7 +30,8 @@ export function SearchScreen({ route }: { route: Extract<Route, { name: "search"
   const [view, setView] = useState<"grid" | "list">("grid");
   useEffect(() => { setF(seed); if (route.saved) setQuery(route.saved.q || ""); }, [seed]);
 
-  const results = applyFilters(S.MODELS, query, f, searchIds);
+  const search = searchView(query, settled);
+  const results = applyFilters(S.MODELS, search.listQuery, f, search.listIds);
   const onOpen = (m: Model) => nav({ name: "model", id: m.id });
   const suggestions = ["support-free", "articulated", "vase-mode", "functional", "low-poly"];
 
@@ -51,7 +53,7 @@ export function SearchScreen({ route }: { route: Extract<Route, { name: "search"
       <Toolbar view={view} setView={setView} count={results.length} hideFilterToggle />
       <div className="with-filters">
         <FiltersPanel f={f} setF={setF} models={S.MODELS} />
-        <ModelResults models={results} view={view} onOpen={onOpen} fav={fav} onFav={onFav} />
+        <SearchGrid search={search} models={results} view={view} onOpen={onOpen} fav={fav} onFav={onFav} />
       </div>
     </div>
   );

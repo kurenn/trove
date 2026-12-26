@@ -5,6 +5,7 @@ import { create } from "zustand";
 import type { Route, Dataset, Library, Model, ModelFile, Plate, PrintStatus } from "../data/types";
 import { MOCK_DATASET, mockPlates, mockSetPlatePrinted } from "../data/mock";
 import { isTauri, api, loadConvert } from "./tauri";
+import { searchKey, needsIndex, type Settled } from "./search";
 
 export type Phase = "setup" | "app";
 
@@ -31,14 +32,16 @@ export interface TweakState {
 interface AppState {
   phase: Phase;
   route: Route;
+  /** The text in the search box. */
   query: string;
-  /** Model ids matching `query`, ranked best-first, from the backend FTS search
-      (search_model_ids) — populated (debounced) under Tauri while `query` is
-      non-empty, else null. `applyFilters` restricts to this set instead of its
-      client-side substring search when set, which is the only way real (slim)
-      data can be found by filename. Null in the browser/mock (isTauri false) —
-      applyFilters' existing substring path is unaffected there. */
-  searchIds: string[] | null;
+  /** The search the lists are computed from: a text and the answer to it, written
+      together. Under Tauri a text of three or more characters is answered
+      (debounced) by the backend's ranked search, `search_model_ids`, which is the
+      only way real (slim) data can be found by filename; a shorter text, an empty
+      one and the browser mock are answered at once by `applyFilters`' own
+      substring search. While `query` has no answer yet this stays on the previous
+      text. */
+  settled: Settled;
   fav: string[];
   sidebarOpen: boolean;
   searchOpen: boolean;
@@ -140,14 +143,59 @@ export interface ScanLive {
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-// Debounce state for the backend FTS search (searchIds) triggered from setQuery.
-// A monotonic token — not just clearing the timer — is what protects against a
-// SLOW response landing after a newer, faster one: e.g. "bat"'s request is still
-// in flight when the user types "batman", whose (faster) response should win;
-// without the token check, "bat"'s response arriving later would clobber it.
-let searchDebounce: ReturnType<typeof setTimeout> | undefined;
-let searchToken = 0;
+// State of the backend search behind `settled`. A sequence number — not just
+// clearing the timer — is what protects against a SLOW response landing after a
+// newer, faster one: e.g. "bat"'s request is still in flight when the user types
+// "batman", whose (faster) response should win; without the check, "bat"'s
+// response arriving later would clobber it.
+let searchTimer: ReturnType<typeof setTimeout> | undefined; // defined only while a debounce waits
+let searchSeq = 0;      // raised by every setQuery that changes the trimmed key
+let inFlight = false;   // a request for searchSeq was sent and has not ended
+let dirty = false;      // a refresh or rename came while inFlight
 const SEARCH_DEBOUNCE_MS = 200;
+
+/** Ask the backend for `key` on behalf of sequence `seq`, and settle its end. */
+function send(key: string, seq: number) {
+  inFlight = true;
+  const end = (apply: () => void) => {
+    // A request that a newer text replaced changes nothing, however it ends.
+    if (seq !== searchSeq) return;
+    inFlight = false;
+    apply();
+    // The data changed while this request was out: ask once more.
+    if (dirty) {
+      dirty = false;
+      send(key, seq);
+    }
+  };
+  api.searchModelIds(key).then(
+    (ids) => end(() => useApp.setState({ settled: { query: key, by: "index", ids } })),
+    (e) => end(() => {
+      console.error("searchModelIds failed", e);
+      // A failed re-ask keeps the ranked list: the client search cannot see file
+      // names, so falling back could drop a hit that is on screen.
+      const { settled } = useApp.getState();
+      if (settled.by === "index" && settled.query === key) return;
+      useApp.setState({ settled: { query: key, by: "fallback" } });
+    }),
+  );
+}
+
+/** The data behind the ranking changed: ask the search on screen again. `settled`
+    is not written here, so the list on screen does not turn pending. */
+function reissue() {
+  const key = searchKey(useApp.getState().query);
+  if (!needsIndex(key, isTauri)) return;
+  // A debounce still waits: its request will read the new data.
+  if (searchTimer !== undefined) return;
+  // Coalesce: refreshes can arrive faster than a search ends, and sending each
+  // would replace the one before it for as long as they keep coming.
+  if (inFlight) {
+    dirty = true;
+    return;
+  }
+  send(key, searchSeq);
+}
 
 /** Resolve a dataset's cached thumbnail + folder-image paths to asset URLs and
     seed the per-id thumb map (preserving runtime-generated renders). Shared by
@@ -167,7 +215,7 @@ async function resolveAssets(data: Dataset, prevThumbs: Record<string, string>) 
 /** Tail of the print-status write queue (see `setPrintStatus`). */
 let statusChain: Promise<void> = Promise.resolve();
 
-// Plates: a monotonic request token (same idea as `searchToken`) so only the newest
+// Plates: a monotonic request token (same idea as `searchSeq`) so only the newest
 // load applies — including `loadPlates(undefined)`, which bumps it so a late result
 // for the previous file is dropped. `platesFile` is what Retry re-issues; `plateGen`
 // numbers plate writes so a superseded write's result can be told apart.
@@ -224,7 +272,7 @@ export const useApp = create<AppState>((set, get) => ({
   phase: import.meta.env.VITE_FORCE_ONBOARDING === "1" || load(ONBOARDED_KEY) !== "1" ? "setup" : "app",
   route: { name: "library" },
   query: "",
-  searchIds: null,
+  settled: { query: "", by: "client" },
   fav: MOCK_DATASET.MODELS.filter((m) => m.liked).map((m) => m.id),
   sidebarOpen: false,
   searchOpen: false,
@@ -248,32 +296,28 @@ export const useApp = create<AppState>((set, get) => ({
   setPhase: (phase) => set({ phase }),
   nav: (route) => set({ route, sidebarOpen: false }),
   setQuery: (query) => {
-    set({ query });
-    clearTimeout(searchDebounce);
-    // No backend search below the trigram FTS's 3-char floor (see Rust
-    // search_model_ids's doc comment — it can't represent a shorter substring
-    // at all and would just come back with an EMPTY array, which — unlike
-    // null — applyFilters reads as "zero models match", wiping the grid for
-    // a 1-2 char query instead of falling back to substring matching), the
-    // browser/mock path, or an empty query (including a clear). All three
-    // resolve synchronously to null so the grid never shows leftover results
-    // and applyFilters' client-side substring path (still covers name/tags/
-    // folder, just not filenames) takes over.
-    if (!isTauri || query.trim().length < 3) {
-      set({ searchIds: null });
+    const key = searchKey(query);
+    // The same trimmed text (a trailing space): what is waiting, sent or settled
+    // still answers it.
+    if (key === searchKey(get().query)) {
+      set({ query });
       return;
     }
-    const token = ++searchToken;
-    searchDebounce = setTimeout(() => {
-      api.searchModelIds(query).then((ids) => {
-        // Ignore a response that's no longer the latest request — protects
-        // against a slow response for an earlier keystroke landing after a
-        // faster one for a later keystroke and clobbering its results.
-        if (token === searchToken) set({ searchIds: ids });
-      }).catch((e) => {
-        console.error("searchModelIds failed", e);
-        if (token === searchToken) set({ searchIds: null });
-      });
+    clearTimeout(searchTimer);
+    searchTimer = undefined;
+    const seq = ++searchSeq;
+    inFlight = false;
+    dirty = false;
+    // A text the client answers settles in the same update as the box.
+    if (!needsIndex(key, isTauri)) {
+      set({ query, settled: { query: key, by: "client" } });
+      return;
+    }
+    // Otherwise `settled` keeps the previous answer until this one arrives.
+    set({ query });
+    searchTimer = setTimeout(() => {
+      searchTimer = undefined;
+      send(key, seq);
     }, SEARCH_DEBOUNCE_MS);
   },
   toggleFav: (id) =>
@@ -319,6 +363,7 @@ export const useApp = create<AppState>((set, get) => ({
       const { data, seeded } = await resolveAssets(raw, get().thumbs);
       // Drop cached hydrations — a rescan may have changed a model's files/parts.
       set({ data, libraries, thumbs: seeded, details: {}, fav: get().fav.filter((id) => data.MODELS.some((m) => m.id === id)) });
+      reissue();
       // Kick a gentle, throttled background pass to render thumbnails for any
       // image-less models that still need one (off the main thread, ≤2 at a time).
       // Folder-image models are handled by the Rust scanner's downscale cache, so
@@ -362,6 +407,7 @@ export const useApp = create<AppState>((set, get) => ({
       const raw = await api.renameCreator(id, name);
       const { data, seeded } = await resolveAssets(raw, get().thumbs);
       set({ data, thumbs: seeded });
+      reissue(); // creator names are ranked
     } else {
       const d = get().data;
       set({ data: { ...d, CREATORS: d.CREATORS.map((c) => (c.id === id ? { ...c, name } : c)) } });

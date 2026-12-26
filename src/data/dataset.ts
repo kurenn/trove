@@ -117,15 +117,15 @@ function stripLibraryRoot(folder: string, libraries: { path: string }[]): string
   return best ? folder.slice(best.length) : folder;
 }
 
-/** `searchIds`, when non-null, is the backend FTS's ranked model-id result for
-    `query` (see store.ts `searchIds` / Rust `search_model_ids`) — the only way
+/** `searchIds`, when non-null, is the backend's ranked model-id result for
+    `query` (see `settled` in store.ts / Rust `search_model_ids`) — the only way
     real (slim) data can be found by FILENAME, since the slim grid payload never
     ships filenames to the client (see build_dataset in index.rs). When set, it
     REPLACES the client-side substring haystack below rather than adding to it:
     the backend index already covers everything the substring path does (name,
     tags, folder path) plus filenames, so there's no coverage gap from switching
-    entirely rather than intersecting the two. Null (browser/mock, or a query
-    too short for the trigram index — see search_model_ids's doc comment) keeps
+    entirely rather than intersecting the two. Null (browser/mock, a failed search for new
+    text, or a query under three characters — see search_model_ids_ranked's doc comment) keeps
     today's exact substring behavior. */
 export function applyFilters(models: Model[], query: string, f: Filters, searchIds?: string[] | null): Model[] {
   const q = (query || "").trim().toLowerCase();

@@ -22,6 +22,39 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-24 — A search list carries the text it answers; a pending list stays, dimmed, and opens nothing
+
+**Decision:** Keep the answered text and its results together, separate from the
+text in the box. While a new answer is pending, keep the old list dimmed and do
+not open its rows. In Cmd-K, Enter in the box can wait for a successful answer;
+in Quick Find it does nothing until ready. A focused button that is not a result
+row keeps its own Enter.
+The 2026-12-24 ranking decision determines order; this one determines which text
+a list answers.
+**Because:** A late answer can otherwise overwrite a newer search, and old IDs
+can be used with new text. A temporary client list can have different members
+and order from the ranked answer.
+**Rejected:** Blanking the list or showing a spinner for each search — flicker.
+Showing the client list first — a jump in members and order. Announcing every
+keystroke — noise. No waiting Enter in Cmd-K — the debounce would swallow Enter
+after most fast queries, and a route change is undone by Back. A waiting Enter in
+Quick Find — it hands a file to another program, which cannot be undone. `inert`
+on the pending list — it hides the busy cue and drops focus. Disabling result
+buttons — a disabled button cannot be reached with Tab. Moving focus from row to
+row — sending it back to the text box is one smaller rule. A development switch
+in the app for slow and failing searches — test code would ship.
+**Unsure about:** After a scrolled list shrank, headless Chrome showed one frame
+without a card in each of 12 runs before this change and in none of 12 with it;
+the script reads the layout, not the painted picture. WebKit was not measured.
+The order of blur, hide and show in the native app was not checked.
+**Affects:** `setQuery` and `reissue` in `src/lib/store.ts`, `searchView` in
+`src/lib/search.ts`, `SearchGrid` and `ScrollTopOn` in `src/components/SearchGrid.tsx`,
+`SearchModal` in `src/components/SearchModal.tsx`, `LibraryScreen` in
+`src/screens/Library.tsx`, `SearchScreen` in `src/screens/Search.tsx`, `Launcher`
+in `src/Launcher.tsx`, `qfReduce` and `qfTarget` in `src/lib/quickfind.ts`, and
+`computeWindow` in `src/components/virtual.ts`. A future collection rename must
+call `reissue()`.
+
 ## 2026-12-24 — Rank models in memory by name; use FTS for Quick Find files
 
 **Decision:** Keep one search entry per model and rank name matches first. Literal
