@@ -77,6 +77,10 @@ export function Launcher() {
   const [open, setOpen] = useState(true);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  /** Counts arrow presses. Only they scroll to the highlight, so a hover or a
+      press never moves the list. */
+  const [arrowed, setArrowed] = useState(0);
   const convRef = useRef<((p: string) => string) | null>(null);
   const stateRef = useRef(state);
   // Publish after commit so a key cannot act on a list not yet on screen.
@@ -164,6 +168,17 @@ export function Launcher() {
     if (row && panelRef.current?.contains(row) && row.dataset.row !== selectedKey) inputRef.current?.focus({ preventScroll: true });
   }, [selectedKey, phase === "ready"]);
 
+  // An answer to new text starts at the top.
+  useLayoutEffect(() => { if (listRef.current) listRef.current.scrollTop = 0; }, [state.answer?.gen]);
+  // After an arrow, show the highlighted row; with the first one, the heading above it too.
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const row = list?.querySelector<HTMLElement>(".lz-row.active");
+    if (!list || !row) return;
+    if (row === list.querySelector(".lz-row")) list.scrollTop = 0;
+    else row.scrollIntoView({ block: "nearest" });
+  }, [arrowed]);
+
   useEffect(() => {
     const onPointer = (e: PointerEvent) => {
       const moved = realMove(pointerRef.current, e.clientX, e.clientY);
@@ -176,8 +191,12 @@ export function Launcher() {
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); dismiss(); }
-      else if (e.key === "ArrowDown") { e.preventDefault(); dispatch({ t: "move", delta: 1 }); }
-      else if (e.key === "ArrowUp") { e.preventDefault(); dispatch({ t: "move", delta: -1 }); }
+      else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        dispatch({ t: "move", delta: e.key === "ArrowDown" ? 1 : -1 });
+        // While pending the highlight does not move, so the list must not either.
+        if (qfPhase(stateRef.current) === "ready") setArrowed((n) => n + 1);
+      }
       else if (e.key === "Enter") {
         const target = e.target instanceof Element ? e.target : null;
         const row = target?.closest<HTMLElement>("[data-row]");
@@ -220,7 +239,7 @@ export function Launcher() {
         <div className="lz-body" aria-busy={phase === "pending"}
              style={{ opacity: phase === "pending" ? 0.55 : 1, transition: `opacity 120ms ${phase === "pending" ? "150ms" : "0ms"}` }}>
           {/* Rows are out of the tab order, so the scroller must not take the Tab meant for the buttons. */}
-          <div className="lz-results" tabIndex={-1}>
+          <div ref={listRef} className="lz-results" tabIndex={-1}>
             {phase === "failed" ? (
               <div className="lz-noresult"><p>Search failed. Change the text to try again.</p></div>
             ) : flat.length === 0 && ((state.answer && q) || !query) && (

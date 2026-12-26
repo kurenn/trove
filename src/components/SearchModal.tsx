@@ -35,6 +35,10 @@ export function SearchModal() {
 
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  /** Counts arrow presses. Only they scroll to the highlight, so a hover, a press
+      or a refresh never moves the list. */
+  const [arrowed, setArrowed] = useState(0);
   /** Last pointer position seen while open, for telling a real move apart. */
   const pointerRef = useRef<[number, number] | null>(null);
   /** Key of the row the user chose, or null for the first row. */
@@ -119,7 +123,10 @@ export function SearchModal() {
       else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         const { view, keys, highlighted } = shown.current;
-        if (!view.pending) setChosen(moveChosen(keys, highlighted, e.key === "ArrowDown" ? 1 : -1));
+        if (!view.pending) {
+          setChosen(moveChosen(keys, highlighted, e.key === "ArrowDown" ? 1 : -1));
+          setArrowed((n) => n + 1);
+        }
       }
       else if (e.key === "Enter") onEnter(e);
     };
@@ -150,6 +157,16 @@ export function SearchModal() {
     if (!(el instanceof HTMLElement) || !el.dataset.row || !panelRef.current?.contains(el)) return;
     if (el.dataset.row !== highlighted) inputRef.current?.focus({ preventScroll: true });
   }, [highlighted, view.pending]);
+  // An answer to new text starts at the top. A refresh for the same text stays put.
+  useLayoutEffect(() => { if (listRef.current) listRef.current.scrollTop = 0; }, [view.listQuery]);
+  // After an arrow, show the highlighted row; with the first one, the heading above it too.
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const row = list?.querySelector<HTMLElement>(".cmdk-row.active");
+    if (!list || !row) return;
+    if (row === list.querySelector(".cmdk-row")) list.scrollTop = 0;
+    else row.scrollIntoView({ block: "nearest" });
+  }, [arrowed]);
 
   if (!open) return null;
   const seeAll = () => { nav({ name: "search" }); onClose(); };
@@ -177,7 +194,7 @@ export function SearchModal() {
           {searchStatus(view, flat.length)}
         </div>
 
-        <div className="cmdk-results" aria-busy={view.pending} style={{ opacity: view.pending ? 0.55 : 1, transition: "opacity 120ms" }}>
+        <div ref={listRef} className="cmdk-results" aria-busy={view.pending} style={{ opacity: view.pending ? 0.55 : 1, transition: "opacity 120ms" }}>
           {!q && (
             <div className="cmdk-suggest">
               <span className="faint" style={{ fontSize: 12.5, fontWeight: 600 }}>Try a tag</span>

@@ -104,7 +104,7 @@
 .lz-body { display: grid; grid-template-columns: 1.32fr 1fr; min-height: 340px; }
 .lz-results { padding: 8px; overflow-y: auto; max-height: 60vh; border-right: 1px solid var(--glass-line); }
 .lz-sect { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--glass-ink3); padding: 12px 12px 6px; }
-.lz-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 12px; border: none; background: none; border-radius: 12px; cursor: pointer; text-align: left; color: inherit; font-family: inherit; }
+.lz-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 12px; border: none; background: none; border-radius: 12px; cursor: pointer; text-align: left; color: inherit; font-family: inherit; scroll-margin: 8px 0; }
 .lz-row:hover { background: var(--glass-row); }
 .lz-row.active { background: var(--glass-active); box-shadow: inset 0 0 0 1px var(--glass-active-bd); }
 .lz-row .nm { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
