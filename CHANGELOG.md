@@ -3,7 +3,7 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
-## [Unreleased]
+## [2.3.0]
 ### Added
 - **Keep track of what you want to print.** Mark a model **To print** or **Printed**, see its status on cards and lists, and filter your library by status. Your choice stays through rescans.
 - **See and tick off project plates.** Open a Bambu Studio or OrcaSlicer 3MF project to see its build plates and previews, and mark each plate printed. Trove notes when it cannot show every plate or preview.
