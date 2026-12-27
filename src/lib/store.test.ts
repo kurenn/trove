@@ -392,6 +392,41 @@ describe("setQuery — the settled search", () => {
   });
 });
 
+describe("preview scan progress", () => {
+  it("preserves library counts during previews and applies real counts when done", () => {
+    useApp.setState({ libraries: [{ id: "lib", name: "Library", type: "local", path: "/lib", models: 17, files: 42, status: "idle", last: "earlier" }], scan: null });
+    const progress = { libId: "lib", models: 0, files: 24, done: false, cancelled: false, phase: "previews", changed: 0 };
+    useApp.getState().applyScanProgress(progress);
+    expect(useApp.getState().libraries[0]).toMatchObject({ models: 17, files: 42 });
+    expect(useApp.getState().scan).toEqual({ libId: "lib", phase: "previews", models: 0, files: 24 });
+    useApp.getState().applyScanProgress({ ...progress, models: 18, files: 43, done: true, phase: "done" });
+    expect(useApp.getState().libraries[0]).toMatchObject({ models: 18, files: 43 });
+    expect(useApp.getState().scan).toBeNull();
+  });
+});
+
+describe("thumbnail refresh", () => {
+  it("drops a lost cached URL, keeps runtime renders, and restores a rebuilt URL", async () => {
+    useApp.getState().setQuery("");
+    useApp.setState({ thumbs: {}, query: "" });
+    listLibraries.mockResolvedValue([]);
+    const dataset = (thumb?: string): Dataset => ({ ...MOCK_DATASET, MODELS: [
+      { ...fullModel("cached"), thumb }, { ...fullModel("render"), thumb: undefined },
+    ] });
+    getDataset.mockResolvedValueOnce(dataset("/cache/dice.jpg"));
+    await useApp.getState().refresh();
+    expect(useApp.getState().thumbs.cached).toBe("asset:///cache/dice.jpg");
+    useApp.getState().setThumb("render", "data:image/png;base64,abc");
+    getDataset.mockResolvedValueOnce(dataset());
+    await useApp.getState().refresh();
+    expect(useApp.getState().thumbs.cached).toBeUndefined();
+    expect(useApp.getState().thumbs.render).toBe("data:image/png;base64,abc");
+    getDataset.mockResolvedValueOnce(dataset("/cache/dice.jpg"));
+    await useApp.getState().refresh();
+    expect(useApp.getState().thumbs.cached).toBe("asset:///cache/dice.jpg");
+  });
+});
+
 describe("hydrateModel", () => {
   it("fetches the full model and resolves its thumbnail to an asset URL", async () => {
     getModel.mockResolvedValueOnce(fullModel("d"));

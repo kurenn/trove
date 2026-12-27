@@ -20,22 +20,39 @@ use walkdir::WalkDir;
 /// Per-library cancellation flags so a scan can be stopped (e.g. on eject) and
 /// so a new scan supersedes an in-flight one for the same library.
 #[derive(Default)]
-pub struct ScanFlags(pub Mutex<HashMap<String, Arc<AtomicBool>>>);
+pub struct ScanFlags(Mutex<HashMap<String, (Arc<AtomicBool>, bool)>>);
 
 impl ScanFlags {
     /// Cancel any running scan for `id` and hand back a fresh flag for a new one.
     fn fresh(&self, id: &str) -> Arc<AtomicBool> {
         let mut map = self.0.lock().unwrap();
-        if let Some(old) = map.get(id) {
+        if let Some((old, _)) = map.get(id) {
             old.store(true, Ordering::SeqCst);
         }
         let flag = Arc::new(AtomicBool::new(false));
-        map.insert(id.to_string(), flag.clone());
+        map.insert(id.to_string(), (flag.clone(), false));
         flag
     }
-    fn cancel(&self, id: &str) {
-        if let Some(f) = self.0.lock().unwrap().get(id) {
+    /// Claim an idle library without superseding a scan.
+    fn try_claim(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        let mut map = self.0.lock().unwrap();
+        if map.contains_key(id) { return None; }
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(id.to_string(), (flag.clone(), true));
+        Some(flag)
+    }
+    fn release(&self, id: &str, flag: &Arc<AtomicBool>) {
+        let mut map = self.0.lock().unwrap();
+        if map.get(id).map_or(false, |(current, _)| Arc::ptr_eq(current, flag)) {
+            map.remove(id);
+        }
+    }
+    fn cancel(&self, id: &str) -> bool {
+        if let Some((f, repair)) = self.0.lock().unwrap().get(id) {
             f.store(true, Ordering::SeqCst);
+            *repair
+        } else {
+            false
         }
     }
 }
@@ -1188,10 +1205,102 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
         .unwrap_or(1) != 0;
     if thumbs_on {
         emit_progress(app, lib_id, total, 0, false, false, "previews", 0);
-        generate_image_thumbs(app, lib_id, &cancel);
+        build_library_thumbs(app, lib_id, root, &cancel);
     }
     // Final tick → clears the indicator + fires the completion toast.
     emit_progress(app, lib_id, total, counters.get().1, true, false, "done", changed);
+}
+
+fn pending_key(lib_id: &str) -> String { format!("thumbs_pending:{lib_id}") }
+
+fn set_thumbs_pending(conn: &Connection, lib_id: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO settings (key,value) VALUES (?1,'1') ON CONFLICT(key) DO UPDATE SET value='1'", params![pending_key(lib_id)])?;
+    Ok(())
+}
+
+// A changed path is protected; a same-path rebuild can still be cleared.
+// Clearing it sets the pending marker so it can be rebuilt again.
+fn clear_checked_thumbs(db: &Mutex<Connection>, lib_id: &str, lost: &[(String, String)]) -> u32 {
+    if lost.is_empty() { return 0; }
+    let result = (|| -> rusqlite::Result<u32> {
+        let mut conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction()?;
+        let mut cleared = 0;
+        for (id, path) in lost {
+            cleared += tx.execute("UPDATE models SET thumb=NULL WHERE id=?1 AND library_id=?2 AND thumb=?3", params![id, lib_id, path])? as u32;
+        }
+        if cleared > 0 { set_thumbs_pending(&tx, lib_id)?; }
+        tx.commit()?;
+        Ok(cleared)
+    })();
+    result.unwrap_or_else(|e| { eprintln!("[thumbs] {lib_id}: cannot clear lost previews: {e}"); 0 })
+}
+
+fn clear_lost_thumbs(db: &Mutex<Connection>, lib_id: &str) -> u32 {
+    let rows: Vec<(String, String)> = match db.lock() {
+        Ok(conn) => conn.prepare("SELECT id, thumb FROM models WHERE library_id=?1 AND thumb IS NOT NULL AND thumb<>''")
+            .and_then(|mut st| st.query_map(params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .unwrap_or_default(),
+        Err(_) => return 0,
+    };
+    let lost: Vec<_> = rows.into_iter().filter(|(_, path)| matches!(Path::new(path).try_exists(), Ok(false))).collect();
+    clear_checked_thumbs(db, lib_id, &lost)
+}
+
+fn thumb_root_reachable(root: &Path) -> bool {
+    std::fs::read_dir(root).ok().and_then(|mut entries| entries.next()).is_some_and(|entry| entry.is_ok())
+}
+
+fn should_repair_thumbs(pending: bool, cancelled: bool, reachable: impl FnOnce() -> bool) -> bool {
+    pending && !cancelled && reachable()
+}
+
+fn finish_thumbs_pending(db: &Mutex<Connection>, lib_id: &str, cancelled: bool, reachable: bool, saved: bool) {
+    if !cancelled && reachable && saved {
+        if let Ok(conn) = db.lock() {
+            let _ = conn.execute("DELETE FROM settings WHERE key=?1", params![pending_key(lib_id)]);
+        }
+    }
+}
+
+fn build_library_thumbs(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: &Arc<AtomicBool>) {
+    let db = app.state::<Db>();
+    if let Ok(conn) = db.0.lock() { let _ = set_thumbs_pending(&conn, lib_id); }
+    if clear_lost_thumbs(&db.0, lib_id) > 0 { let _ = app.emit("dataset-changed", ()); }
+    let saved = generate_image_thumbs(app, lib_id, cancel);
+    let reachable = thumb_root_reachable(root);
+    finish_thumbs_pending(&db.0, lib_id, cancel.load(Ordering::SeqCst), reachable, saved);
+}
+
+/// Repair lost cached previews in the background, without scanning the library.
+pub fn repair_thumbnails_at_startup(app: &tauri::AppHandle) {
+    let db = app.state::<Db>();
+    let libraries: Vec<(String, String, u32, u32)> = match db.0.lock() {
+        Ok(conn) => conn.prepare("SELECT l.id, l.path, (SELECT COUNT(*) FROM models m WHERE m.library_id=l.id), (SELECT COALESCE(SUM(m.file_count),0) FROM models m WHERE m.library_id=l.id) FROM libraries l WHERE l.thumbs=1")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
+            .unwrap_or_default(),
+        Err(_) => return,
+    };
+    for (id, path, total, file_total) in libraries {
+        let flags = app.state::<ScanFlags>();
+        let Some(cancel) = flags.try_claim(&id) else { continue; };
+        if clear_lost_thumbs(&db.0, &id) > 0 { let _ = app.emit("dataset-changed", ()); }
+        let pending = db.0.lock().ok().and_then(|conn| conn.query_row(
+            "SELECT 1 FROM settings WHERE key=?1", params![pending_key(&id)], |r| r.get::<_, i64>(0),
+        ).optional().ok()).flatten().is_some();
+        let root = Path::new(&path);
+        if should_repair_thumbs(pending, cancel.load(Ordering::SeqCst), || thumb_root_reachable(root)) {
+            emit_progress(app, &id, total, 0, false, false, "previews", 0);
+            build_library_thumbs(app, &id, root, &cancel);
+            let counts = db.0.lock().ok().and_then(|conn| conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM models WHERE library_id=?1), (SELECT COALESCE(SUM(file_count),0) FROM models WHERE library_id=?1)",
+                params![id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+            ).ok()).unwrap_or((total, file_total));
+            emit_progress(app, &id, counts.0, counts.1, true, cancel.load(Ordering::SeqCst), "done", 0);
+            let _ = app.emit("dataset-changed", ());
+        }
+        flags.release(&id, &cancel);
+    }
 }
 
 /// Downscale each model's folder image (its `preview`) into the local thumbnail
@@ -1199,42 +1308,47 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
 /// Only touches new/changed models (those with a `preview` but no cached `thumb`);
 /// reads each source once, resizes to ≤512px, writes JPEG, points `thumb` at it.
 /// Runs in the scan's background thread — gentle, cancellable, and incremental.
-fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<AtomicBool>) {
+fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<AtomicBool>) -> bool {
     use tauri::Manager;
     let db = app.state::<Db>();
     let dir = match app.path().app_cache_dir() {
         Ok(d) => d.join("thumbs"),
-        Err(_) => return,
+        Err(_) => return false,
     };
     if std::fs::create_dir_all(&dir).is_err() {
-        return;
+        return false;
     }
+    let mut saved = true;
     let todo: Vec<(String, String)> = match db.0.lock() {
-        Ok(conn) => conn
+        Ok(conn) => match conn
             .prepare(
                 "SELECT id, preview FROM models
                  WHERE library_id=?1 AND preview IS NOT NULL AND (thumb IS NULL OR thumb='')",
             )
             .and_then(|mut st| {
-                st.query_map(params![lib_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default(),
-        Err(_) => return,
+                st.query_map(params![lib_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect()
+            }) {
+                Ok(rows) => rows,
+                Err(_) => return false,
+            },
+        Err(_) => return false,
     };
 
     let mut done = 0u32;
     for (id, src) in todo {
         if cancel.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         let out = dir.join(format!("{id}.jpg"));
-        if downscale_image(Path::new(&src), &out, 512).is_ok() {
-            if let Ok(conn) = db.0.lock() {
-                let _ = conn.execute(
+        if let Ok(img) = image::open(Path::new(&src)) {
+            if write_scaled(img, &out, 512).is_err() { saved = false; continue; }
+            match db.0.lock() {
+                Ok(conn) => if conn.execute(
                     "UPDATE models SET thumb=?2 WHERE id=?1",
                     params![id, out.to_string_lossy().to_string()],
-                );
+                ).is_err() { saved = false; },
+                Err(_) => saved = false,
             }
             done += 1;
             // Let the grid swap placeholders for real previews as they land, and
@@ -1253,7 +1367,7 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
     // embedded thumbnail from a .3mf (reliable) or .blend (best-effort) so 3mf/
     // blend-only models get a real preview without rendering any mesh.
     let rows: Vec<(String, String, String)> = match db.0.lock() {
-        Ok(conn) => conn
+        Ok(conn) => match conn
             .prepare(
                 "SELECT m.id, f.path, f.type FROM models m
                  JOIN files f ON f.model_id = m.id
@@ -1263,11 +1377,12 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
             .and_then(|mut st| {
                 st.query_map(params![lib_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-                })
-                .map(|rs| rs.flatten().collect())
-            })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+                })?.collect()
+            }) {
+                Ok(rows) => rows,
+                Err(_) => return false,
+            },
+        Err(_) => return false,
     };
     // One candidate per model, preferring a .3mf over a .blend.
     let mut by_model: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
@@ -1288,9 +1403,11 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
             .or_else(|| blend.as_deref().and_then(|p| extract_blend_thumbnail(Path::new(p))));
         if let Some(bytes) = png {
             let out = dir.join(format!("{id}.jpg"));
-            if downscale_bytes(&bytes, &out, 512).is_ok() {
-                if let Ok(conn) = db.0.lock() {
-                    let _ = conn.execute("UPDATE models SET thumb=?2 WHERE id=?1", params![id, out.to_string_lossy().to_string()]);
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                if write_scaled(img, &out, 512).is_err() { saved = false; continue; }
+                match db.0.lock() {
+                    Ok(conn) => if conn.execute("UPDATE models SET thumb=?2 WHERE id=?1", params![id, out.to_string_lossy().to_string()]).is_err() { saved = false; },
+                    Err(_) => saved = false,
                 }
                 emb += 1;
                 if emb % 24 == 0 {
@@ -1310,8 +1427,8 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
     // had to fetch() the whole mesh over the network share to render one; OBJ
     // still falls back to the webview.
     let stl_candidates = match db.0.lock() {
-        Ok(conn) => stl_thumb_candidates(&conn, lib_id),
-        Err(_) => Vec::new(),
+        Ok(conn) => match stl_thumb_candidates(&conn, lib_id) { Ok(rows) => rows, Err(_) => return false },
+        Err(_) => return false,
     };
     let mut stl = 0u32;
     for (id, path) in stl_candidates {
@@ -1333,18 +1450,21 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
             }
             let out = dir.join(format!("{id}.jpg"));
             if img.save(&out).is_ok() {
-                if let Ok(conn) = db.0.lock() {
-                    let _ = conn.execute(
+                match db.0.lock() {
+                    Ok(conn) => if conn.execute(
                         "UPDATE models SET thumb=?2, dim_w=?3, dim_d=?4, dim_h=?5
                          WHERE id=?1 AND (thumb IS NULL OR thumb='')",
                         params![id, out.to_string_lossy().to_string(), dims.w, dims.d, dims.h],
-                    );
+                    ).is_err() { saved = false; },
+                    Err(_) => saved = false,
                 }
                 stl += 1;
                 if stl % 24 == 0 {
                     let _ = app.emit("dataset-changed", ());
                     emit_progress(app, lib_id, 0, done + emb + stl, false, false, "previews", 0);
                 }
+            } else {
+                saved = false;
             }
         }
     }
@@ -1352,6 +1472,7 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
         let _ = app.emit("dataset-changed", ());
     }
     eprintln!("[scan] {lib_id}: cached {done} folder-image + {emb} embedded + {stl} STL-rendered thumbnails");
+    saved
 }
 
 /// One STL candidate per model still missing a cached preview: the smallest
@@ -1359,7 +1480,7 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
 /// `src/three/thumbs.ts` (which also picks the smallest STL/OBJ part) so the
 /// Rust pass and the webview fallback never pick different meshes for the same
 /// model.
-fn stl_thumb_candidates(conn: &Connection, lib_id: &str) -> Vec<(String, String)> {
+fn stl_thumb_candidates(conn: &Connection, lib_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
     let rows: Vec<(String, String, i64)> = conn
         .prepare(
             "SELECT m.id, f.path, f.size FROM models m
@@ -1370,10 +1491,8 @@ fn stl_thumb_candidates(conn: &Connection, lib_id: &str) -> Vec<(String, String)
         .and_then(|mut st| {
             st.query_map(params![lib_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-            })
-            .map(|rs| rs.flatten().collect())
-        })
-        .unwrap_or_default();
+            })?.collect()
+        })?;
     let mut by_model: BTreeMap<String, (String, i64)> = BTreeMap::new();
     for (id, path, size) in rows {
         match by_model.get_mut(&id) {
@@ -1384,19 +1503,7 @@ fn stl_thumb_candidates(conn: &Connection, lib_id: &str) -> Vec<(String, String)
             }
         }
     }
-    by_model.into_iter().map(|(id, (path, _size))| (id, path)).collect()
-}
-
-/// Decode an image, shrink so the longest side ≤ `max`, and write a JPEG.
-fn downscale_image(src: &Path, out: &Path, max: u32) -> Result<(), String> {
-    let img = image::open(src).map_err(|e| e.to_string())?;
-    write_scaled(img, out, max)
-}
-
-/// Same as `downscale_image` but from in-memory image bytes (embedded thumbnails).
-fn downscale_bytes(bytes: &[u8], out: &Path, max: u32) -> Result<(), String> {
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-    write_scaled(img, out, max)
+    Ok(by_model.into_iter().map(|(id, (path, _size))| (id, path)).collect())
 }
 
 fn write_scaled(img: image::DynamicImage, out: &Path, max: u32) -> Result<(), String> {
@@ -2235,6 +2342,7 @@ fn spawn_scan(app: &tauri::AppHandle, lib_id: String, path: String, watch: bool,
         if watch && !cancel.load(Ordering::SeqCst) {
             crate::watch::start(&app, &lib_id, &path);
         }
+        app.state::<ScanFlags>().release(&lib_id, &cancel);
     });
 }
 
@@ -2296,9 +2404,10 @@ pub fn rescan_library(app: tauri::AppHandle, db: State<Db>, id: String, force: O
 /// Stop an in-flight scan for a library without removing it (the Stop button).
 #[tauri::command]
 pub fn cancel_scan(app: tauri::AppHandle, db: State<Db>, id: String) -> Result<(), String> {
-    app.state::<ScanFlags>().cancel(&id);
-    if let Ok(conn) = db.0.lock() {
-        let _ = conn.execute("UPDATE libraries SET status='idle', last='just now' WHERE id=?1", params![id]);
+    if !app.state::<ScanFlags>().cancel(&id) {
+        if let Ok(conn) = db.0.lock() {
+            let _ = conn.execute("UPDATE libraries SET status='idle', last='just now' WHERE id=?1", params![id]);
+        }
     }
     Ok(())
 }
@@ -4112,6 +4221,139 @@ mod tests {
     }
 
     #[test]
+    fn lost_thumbs_are_cleared_per_library_without_changing_dimensions_and_become_stl_candidates() {
+        let (root, conn, _index) = search_fixture("lost_thumbs");
+        let existing = root.0.join("exists.jpg");
+        fs::write(&existing, b"image").unwrap();
+        let lost = root.0.join("lost.jpg").to_string_lossy().to_string();
+        conn.execute("INSERT INTO libraries (id,name,type,path) VALUES ('other','Other','local','other')", []).unwrap();
+        for id in ["lost", "existing", "empty"] { add_model(&conn, &root, id, id, "", id); }
+        conn.execute("INSERT INTO models (id,library_id,name,folder,thumb) VALUES ('other','other','Other','other',?1)", params![lost]).unwrap();
+        conn.execute("UPDATE models SET thumb=?1,dim_w=11,dim_d=22,dim_h=33 WHERE id='lost'", params![lost]).unwrap();
+        conn.execute("UPDATE models SET thumb=?1 WHERE id='existing'", params![existing.to_string_lossy()]).unwrap();
+        conn.execute("UPDATE models SET thumb='' WHERE id='empty'", []).unwrap();
+        add_file(&conn, "lost", "lost.stl");
+        let db = Mutex::new(conn);
+        assert_eq!(clear_lost_thumbs(&db, "lib"), 1);
+        let conn = db.lock().unwrap();
+        let row: (Option<String>, i64, i64, i64) = conn.query_row("SELECT thumb,dim_w,dim_d,dim_h FROM models WHERE id='lost'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(row, (None, 11, 22, 33));
+        for (id, expected) in [("existing", existing.to_string_lossy().to_string()), ("empty", String::new()), ("other", lost)] {
+            let thumb: String = conn.query_row("SELECT thumb FROM models WHERE id=?1", params![id], |r| r.get(0)).unwrap();
+            assert_eq!(thumb, expected);
+        }
+        assert_eq!(stl_thumb_candidates(&conn, "lib").unwrap()[0].0, "lost");
+        let keys: Vec<String> = conn.prepare("SELECT key FROM settings WHERE key LIKE 'thumbs_pending:%'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(keys, vec![pending_key("lib")]);
+    }
+
+    #[test]
+    fn no_lost_thumbs_leaves_no_pending_marker() {
+        let (root, conn, _index) = search_fixture("no_lost_thumbs");
+        let existing = root.0.join("exists.jpg");
+        fs::write(&existing, b"image").unwrap();
+        add_model(&conn, &root, "one", "one", "", "one");
+        conn.execute("UPDATE models SET thumb=?1", params![existing.to_string_lossy()]).unwrap();
+        let db = Mutex::new(conn);
+        assert_eq!(clear_lost_thumbs(&db, "lib"), 0);
+        assert_eq!(db.lock().unwrap().query_row("SELECT COUNT(*) FROM settings WHERE key=?1", params![pending_key("lib")], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn changed_thumb_after_check_is_not_cleared() {
+        let (root, conn, _index) = search_fixture("changed_thumb_after_check");
+        add_model(&conn, &root, "one", "one", "", "one");
+        conn.execute("UPDATE models SET thumb='new' WHERE id='one'", []).unwrap();
+        let db = Mutex::new(conn);
+        assert_eq!(clear_checked_thumbs(&db, "lib", &[("one".into(), "old".into())]), 0);
+        let conn = db.lock().unwrap();
+        assert_eq!(conn.query_row("SELECT thumb FROM models WHERE id='one'", [], |r| r.get::<_, String>(0)).unwrap(), "new");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM settings WHERE key=?1", params![pending_key("lib")], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn thumb_under_regular_file_is_kept_on_existence_error() {
+        let (root, conn, _index) = search_fixture("thumb_check_error");
+        let file = root.0.join("not_a_dir");
+        fs::write(&file, b"x").unwrap();
+        let thumb = file.join("thumb.jpg").to_string_lossy().to_string();
+        assert!(Path::new(&thumb).try_exists().is_err());
+        add_model(&conn, &root, "one", "one", "", "one");
+        conn.execute("UPDATE models SET thumb=?1 WHERE id='one'", params![thumb]).unwrap();
+        let db = Mutex::new(conn);
+        assert_eq!(clear_lost_thumbs(&db, "lib"), 0);
+        assert_eq!(db.lock().unwrap().query_row("SELECT thumb FROM models WHERE id='one'", [], |r| r.get::<_, String>(0)).unwrap(), thumb);
+    }
+
+    #[test]
+    fn startup_repair_checks_root_only_when_pending_and_not_cancelled() {
+        for (pending, cancelled, reachable, expected, calls) in [
+            (false, false, true, false, 0), (true, true, true, false, 0),
+            (true, false, false, false, 1), (true, false, true, true, 1),
+        ] {
+            let mut called = 0;
+            assert_eq!(should_repair_thumbs(pending, cancelled, || { called += 1; reachable }), expected);
+            assert_eq!(called, calls);
+        }
+    }
+
+    #[test]
+    fn cancel_reports_only_the_current_repair_flag() {
+        let flags = ScanFlags::default();
+        assert!(!flags.cancel("lib"));
+        let repair = flags.try_claim("lib").unwrap();
+        assert!(flags.cancel("lib"));
+        assert!(repair.load(Ordering::SeqCst));
+        flags.release("lib", &repair);
+        let scan = flags.fresh("lib");
+        assert!(!flags.cancel("lib"));
+        flags.release("lib", &scan);
+        let repair = flags.try_claim("lib").unwrap();
+        let scan = flags.fresh("lib");
+        assert!(repair.load(Ordering::SeqCst));
+        assert!(!flags.cancel("lib"));
+        flags.release("lib", &scan);
+    }
+
+    #[test]
+    fn thumb_root_requires_a_readable_nonempty_directory() {
+        let (root, _conn, _index) = search_fixture("thumb_root_reachable");
+        let dir = root.0.join("mount");
+        assert!(!thumb_root_reachable(&dir));
+        fs::create_dir(&dir).unwrap();
+        assert!(!thumb_root_reachable(&dir));
+        fs::write(dir.join("file"), b"x").unwrap();
+        assert!(thumb_root_reachable(&dir));
+    }
+
+    #[test]
+    fn repair_flag_cannot_replace_existing_and_is_stopped_by_fresh_or_cancel() {
+        let flags = ScanFlags::default();
+        let first = flags.try_claim("lib").unwrap();
+        assert!(flags.try_claim("lib").is_none());
+        let second = flags.fresh("lib");
+        assert!(first.load(Ordering::SeqCst));
+        flags.release("lib", &first);
+        assert!(flags.try_claim("lib").is_none());
+        flags.release("lib", &second);
+        let third = flags.try_claim("lib").unwrap();
+        flags.cancel("lib");
+        assert!(third.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn pending_marker_removed_only_for_complete_reachable_runs() {
+        let (_root, conn, _index) = search_fixture("pending_marker_decisions");
+        let db = Mutex::new(conn);
+        for (cancelled, reachable, saved, expected) in [(true, true, true, 1), (false, false, true, 1), (false, true, false, 1), (false, true, true, 0)] {
+            set_thumbs_pending(&db.lock().unwrap(), "lib").unwrap();
+            finish_thumbs_pending(&db, "lib", cancelled, reachable, saved);
+            let count: i64 = db.lock().unwrap().query_row("SELECT COUNT(*) FROM settings WHERE key=?1", params![pending_key("lib")], |r| r.get(0)).unwrap();
+            assert_eq!(count, expected);
+        }
+    }
+
+    #[test]
     fn stl_render_pass_populates_thumb_and_writes_jpg() {
         // Exercises the same query + render + persist steps the third pass in
         // generate_image_thumbs runs (that pass itself needs a live AppHandle,
@@ -4136,7 +4378,7 @@ mod tests {
         assert!(before.is_none(), "no thumb before the render pass");
 
         // Query step (db-locked in the real pass) — must pick the model's STL.
-        let candidates = stl_thumb_candidates(&conn, "lib");
+        let candidates = stl_thumb_candidates(&conn, "lib").unwrap();
         assert_eq!(candidates.len(), 1, "one STL candidate, got {candidates:?}");
         assert_eq!(candidates[0].0, id);
 

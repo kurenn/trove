@@ -22,6 +22,22 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-27 — Recorded thumbnails count only while the cache file exists
+
+**Decision:** Clear missing thumbnail paths at launch or after scans, and rebuild
+previews when possible. Keep unfinished work pending after cancellation, an
+unreachable root, or a cache/database save failure.
+**Because:** Cache cleanup can leave thousands of broken paths. Startup repair is
+not a rescan: it does no walk. When work is pending and the root is reachable,
+it reads sources for models without thumbnails, including older failed previews.
+**Rejected:** `app_data_dir` would put rebuildable images into backups; checking
+files on every dataset read adds repeated I/O; forced reindex walks everything.
+**Unsure about:** A source that can no longer render shows a placeholder and is
+retried by later scans or another pending repair.
+**Affects:** `index.rs`, startup setup, and thumbnail presentation.
+
+---
+
 ## 2026-12-24 — A search list carries the text it answers; a pending list stays, dimmed, and opens nothing
 
 **Decision:** Keep the answered text and its results together, separate from the

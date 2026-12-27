@@ -208,7 +208,9 @@ async function resolveAssets(data: Dataset, prevThumbs: Record<string, string>) 
     thumb: m.thumb ? conv(m.thumb) : undefined,
     preview: m.preview ? conv(m.preview) : undefined,
   }));
-  const seeded: Record<string, string> = { ...prevThumbs };
+  const seeded: Record<string, string> = Object.fromEntries(
+    Object.entries(prevThumbs).filter(([, url]) => url.startsWith("data:")),
+  );
   for (const m of data.MODELS) if (m.thumb) seeded[m.id] = m.thumb;
   return { data, seeded };
 }
@@ -343,7 +345,7 @@ export const useApp = create<AppState>((set, get) => ({
     set((s) => ({
       libraries: s.libraries.map((l) =>
         l.id === p.libId
-          ? { ...l, status: p.done && !p.cancelled ? l.status : "scanning", models: p.models, files: p.files }
+          ? { ...l, status: p.done && !p.cancelled ? l.status : "scanning", models: p.phase === "previews" ? l.models : p.models, files: p.phase === "previews" ? l.files : p.files }
           : l
       ),
       // …and drive the live sidebar indicator (cleared when the scan finishes).

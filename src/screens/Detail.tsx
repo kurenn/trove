@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Icon, Avatar, Tag } from "../components/Icons";
-import { Thumb, Viewer3D, type ViewerMode } from "../three/Viewer";
+import { Thumb, Viewer3D, useImageFallback, type ViewerMode } from "../three/Viewer";
 import { MiniCard, StatusBadge } from "../components/cards";
 import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateProject, plateLabel, plateAriaLabel, platesSummary } from "../data/dataset";
 import { CollectionMenu } from "../components/CollectionMenu";
@@ -92,7 +92,7 @@ export function DetailScreen({ model }: { model: Model }) {
   const sourceFiles = m.files.filter((f) => SOURCE_TYPES.includes((f.type || "").toLowerCase()));
   // Cached local image used as the instant poster (downscaled render / rendered thumb).
   const liveThumb = useApp((s) => s.thumbs[m.id]);
-  const poster = liveThumb ?? m.thumb;
+  const { url: poster, onError: posterError } = useImageFallback(liveThumb ?? (isTauri && liveRow ? liveRow.thumb : m.thumb));
   // Whether the selected part is a loadable mesh, and whether to show the demo
   // procedural shape. Procedural is ONLY for mock/browser data — a real on-disk
   // model with no renderable mesh (e.g. a .blend) shows its cached image instead.
@@ -187,7 +187,7 @@ export function DetailScreen({ model }: { model: Model }) {
                 // a .blend / non-mesh with no thumbnail shows a neutral tile.
                 <button className="viewer-poster" onClick={() => renderable && setShow3D(true)} disabled={!renderable}>
                   {poster
-                    ? <img src={poster} alt={part.name} draggable={false} />
+                    ? <img src={poster} onError={posterError} alt={part.name} draggable={false} />
                     : blendOnly
                       ? <span className="viewer-typetile">BLEND</span>
                       : <span className="spool-thumb-ph-icon" style={{ color: part.color }}><Icon name="cube" size={48} /></span>}
