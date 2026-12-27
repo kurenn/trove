@@ -18,6 +18,25 @@ jobs:
     outputs:
       release_id: ${{ steps.create.outputs.result }}
     steps:
+      # Without these, Tauri would quietly build unsigned macOS apps. Stop before
+      # a draft exists instead.
+      - name: Check Apple signing secrets
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          missing=0
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Set the $name repo secret."
+              missing=1
+            fi
+          done
+          exit $missing
+
       - uses: actions/checkout@v4
 
       - name: Build release notes
@@ -114,7 +133,62 @@ jobs:
           # can verify + auto-update. Keys live in repo Actions secrets.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS code signing + notarization (Developer ID). The identity is
+          # pinned so a build can never pick another team's certificate. Only the
+          # macOS jobs get the secrets.
+          APPLE_CERTIFICATE: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: "Developer ID Application: Abraham Kuri Vargas (Z6D6JF2RJN)"
+          APPLE_ID: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: Z6D6JF2RJN
         with:
           # Upload into the release created above — no create-race between jobs.
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
+
+      # Tauri notarizes the app but only signs the .dmg around it, and macOS checks
+      # the .dmg too. Notarize it, then replace the copy uploaded above.
+      - name: Notarize the .dmg
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        env:
+          ARGS: ${{ matrix.args }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          DMG=$(ls "src-tauri/target/${ARGS#--target }/release/bundle"/dmg/Trove_*.dmg)
+          NAME=$(basename "$DMG")
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id Z6D6JF2RJN --wait
+          xcrun stapler staple "$DMG"
+          OLD=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name==\"$NAME\") | .id")
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$OLD"
+          gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$NAME" \
+            -H "Content-Type: application/octet-stream" --input "$DMG" --jq .state
+
+      # Check the two files people actually get: the .dmg and the updater archive.
+      # (The release is still a draft at this point.)
+      - name: Check the macOS apps are signed and notarized
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        env:
+          ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          BUNDLE="src-tauri/target/${ARGS#--target }/release/bundle"
+          check() {
+            codesign --verify --deep --strict --verbose=2 "$1"
+            codesign -dv "$1" 2>&1 | grep -x 'TeamIdentifier=Z6D6JF2RJN'
+            xcrun stapler validate "$1"
+          }
+          mkdir "$RUNNER_TEMP/updater" "$RUNNER_TEMP/dmg"
+          tar -xzf "$BUNDLE/macos/Trove.app.tar.gz" -C "$RUNNER_TEMP/updater"
+          check "$RUNNER_TEMP/updater/Trove.app"
+          xcrun stapler validate "$BUNDLE"/dmg/Trove_*.dmg
+          spctl -a -t open --context context:primary-signature -vv "$BUNDLE"/dmg/Trove_*.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$BUNDLE"/dmg/Trove_*.dmg
+          check "$RUNNER_TEMP/dmg/Trove.app"
+          hdiutil detach "$RUNNER_TEMP/dmg"

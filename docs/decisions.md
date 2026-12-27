@@ -22,6 +22,26 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-27 — macOS builds are signed and notarized with a pinned Developer ID
+
+**Decision:** Release builds are signed with the maintainer's Developer ID and
+notarized. The identity and team ID are pinned in `release.yml`. A release stops
+before the draft if an Apple secret is missing, and fails if a finished macOS app
+isn't signed by that team, or the app or its `.dmg` has no notarization ticket.
+Tauri notarizes only the app, so the workflow notarizes the `.dmg` itself.
+Publish a draft only if the whole run is green; otherwise delete it, because files
+are uploaded before they are checked.
+**Because:** An unsigned download says "Trove is damaged", the worst first
+impression for an app people trust with their files. The cost that deferred this is
+gone: the Developer account now exists and already signs Trawl.
+**Rejected:** Falling back to an unsigned build when secrets are missing, because it
+would ship the "damaged" dialog again without anyone noticing.
+**Unsure about:** Upkeep. The certificate expires on 2027-12-13, and the notarization
+password stops working if the Apple account password changes. Either blocks releases,
+not installed copies.
+**Affects:** `.github/workflows/release.yml`, `.github/release-footer.md`, install docs.
+Supersedes "Unnotarized macOS builds, deliberately".
+
 ## 2026-12-27 — Recorded thumbnails count only while the cache file exists
 
 **Decision:** Clear missing thumbnail paths at launch or after scans, and rebuild
@@ -404,6 +424,8 @@ MIT/self-hosted.
 dialog on first download, which is the worst possible first impression for a
 trust-dependent app. Worth revisiting on any real adoption signal.
 **Affects:** `.github/workflows/release.yml`, install docs, first-run UX.
+**Superseded** by "2026-12-27 — macOS builds are signed and notarized with a pinned
+Developer ID".
 
 ---
 
