@@ -3,7 +3,7 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
-## [Unreleased]
+## [2.3.1]
 ### Fixed
 - **Large numbers are easier to read.** Counts, sizes and dimensions now use a comma for thousands, so 1542 reads 1,542.
 - **Missing previews come back.** Trove notices lost cached previews at the next launch or scan and attempts to rebuild missing previews. Until then those models show the normal placeholder instead of a broken-image icon.
