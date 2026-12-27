@@ -4,6 +4,7 @@ import { Icon, Avatar } from "./Icons";
 import { Thumb } from "../three/Viewer";
 import { VirtualGrid } from "./VirtualGrid";
 import { creatorById, fmtSize, isReal, partCount, fileCount, printStatusOf, printStatusLabel } from "../data/dataset";
+import { fmtNum } from "../lib/format";
 import type { Creator, Model, PrintStatus } from "../data/types";
 
 // Above this many cards, switch the grid to windowed rendering.
@@ -28,14 +29,14 @@ function CardFoot({ m }: { m: Model }) {
     return (
       <div className="card-foot">
         <span><Icon name="printer" size={14} /> {m.printTime}</span>
-        <span><Icon name="scale" size={14} /> {m.filament}g</span>
-        <span style={{ marginLeft: "auto" }}><Icon name="history" size={14} /> {m.makes}</span>
+        <span><Icon name="scale" size={14} /> {m.filament != null && fmtNum(m.filament)}g</span>
+        <span style={{ marginLeft: "auto" }}><Icon name="history" size={14} /> {m.makes != null && fmtNum(m.makes)}</span>
       </div>
     );
   }
   return (
     <div className="card-foot">
-      <span><Icon name="cube" size={14} /> {m.fileCount ?? m.files.length} files</span>
+      <span><Icon name="cube" size={14} /> {fmtNum(m.fileCount ?? m.files.length)} files</span>
       <span><Icon name="scale" size={14} /> {fmtSize(m.totalSize ?? m.files.reduce((n, f) => n + f.size, 0))}</span>
     </div>
   );
@@ -64,8 +65,8 @@ export function ModelCard({ m, onOpen, fav, onFav }: CardProps) {
           <StatusBadge m={m} />
           {!m.supports && <span className="card-badge"><Icon name="check" size={12} /> support-free</span>}
           {partCount(m) > 1
-            ? <span className="card-badge"><Icon name="cube" size={12} /> {partCount(m)} parts</span>
-            : <span className="card-badge">{fileCount(m)} file{fileCount(m) === 1 ? "" : "s"}</span>}
+            ? <span className="card-badge"><Icon name="cube" size={12} /> {fmtNum(partCount(m))} parts</span>
+            : <span className="card-badge">{fmtNum(fileCount(m))} file{fileCount(m) === 1 ? "" : "s"}</span>}
         </div>
       </div>
       <div className="card-body">
@@ -94,9 +95,9 @@ export function ListRow({ m, onOpen, fav, onFav }: CardProps) {
       </div>
       <div className="muted spool-mono" style={{ fontSize: 12.5, display: "flex", gap: 18 }}>
         {m.printTime != null
-          ? <><span>{m.printTime}</span><span>{m.filament}g</span></>
+          ? <><span>{m.printTime}</span><span>{m.filament != null && fmtNum(m.filament)}g</span></>
           : <span>{fmtSize(m.totalSize ?? m.files.reduce((n, f) => n + f.size, 0))}</span>}
-        <span>{m.fileCount ?? m.files.length} files</span>
+        <span>{fmtNum(m.fileCount ?? m.files.length)} files</span>
       </div>
       <button className={"card-fav" + (fav ? " is-fav" : "")} style={{ position: "static", background: "var(--surface-2)" }}
               onClick={(e) => { e.stopPropagation(); onFav(m.id); }}>
@@ -115,8 +116,8 @@ export function MiniCard({ m, onOpen }: { m: Model; onOpen: (m: Model) => void }
         {/* Print stats exist only for demo data; real models show file facts. */}
         <div className="faint" style={{ fontSize: 11.5 }}>
           {m.printTime != null
-            ? <>{m.printTime} · {m.filament}g</>
-            : <>{fileCount(m)} file{fileCount(m) === 1 ? "" : "s"} · {fmtSize(m.totalSize ?? m.files.reduce((n, f) => n + f.size, 0))}</>}
+            ? <>{m.printTime} · {m.filament != null && fmtNum(m.filament)}g</>
+            : <>{fmtNum(fileCount(m))} file{fileCount(m) === 1 ? "" : "s"} · {fmtSize(m.totalSize ?? m.files.reduce((n, f) => n + f.size, 0))}</>}
         </div>
       </div>
     </div>

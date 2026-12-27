@@ -11,8 +11,9 @@ import { MOCK_DATASET } from "./data/mock";
 import type { QuickFile, QuickFolder, QuickResults, GeometryKey } from "./data/types";
 import { qfInit, qfReduce, qfPhase, qfShouldAsk, qfRows, qfTarget, qfStatus, qfEnter, realMove } from "./lib/quickfind";
 import type { QfEvent, QfRow, KeyFocus } from "./lib/quickfind";
+import { fmtNum } from "./lib/format";
 
-const fmtSize = (b: number) => (b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB");
+const fmtSize = (b: number) => (b >= 1e6 ? (b / 1e6).toFixed(1).replace(/^\d+/, (i) => fmtNum(+i)) + " MB" : fmtNum(Math.round(b / 1e3)) + " KB");
 
 /** Browser-dev mock of quick_search over MOCK_DATASET (so the launcher previews
     without a Tauri backend). The real path uses the quick_search command. */
@@ -268,7 +269,7 @@ export function Launcher() {
                 <span className="lz-folder-ico" style={{ background: m.color }}><Icon name="folder" size={19} /></span>
                 <span className="grow">
                   <div className="nm"><HL text={m.name} q={q} /></div>
-                  <div className="sub">{m.files} file{m.files === 1 ? "" : "s"}{m.tags.length ? " · " + m.tags.slice(0, 2).join(", ") : ""}</div>
+                  <div className="sub">{fmtNum(m.files)} file{m.files === 1 ? "" : "s"}{m.tags.length ? " · " + m.tags.slice(0, 2).join(", ") : ""}</div>
                 </span>
                 <Icon name="chevronRight" size={16} style={{ opacity: 0.4 }} />
               </button>
@@ -302,13 +303,13 @@ export function Launcher() {
                 <>
                   <div className="lz-pv-thumb" style={{ background: `radial-gradient(120% 100% at 50% 18%, ${cur.item.color}33, ${cur.item.color}11)` }}>
                     <Thumb geometry={cur.item.geometry as GeometryKey} color={cur.item.color} thumb={thumbUrl(cur.item.thumb)} real={isTauri} />
-                    <span className="lz-pv-badge">{cur.item.files} files</span>
+                    <span className="lz-pv-badge">{fmtNum(cur.item.files)} files</span>
                   </div>
                   <div className="lz-pv-name" style={{ fontFamily: "var(--font-display)" }}><HL text={cur.item.name} q={q} /></div>
                   <div className="lz-pv-path"><Icon name="folder" size={13} style={{ opacity: 0.6 }} /> {cur.item.folder}</div>
                   <div className="lz-pv-meta">
                     <div><div className="k">Files</div><div className="v">{cur.item.fileTypes.join(", ").toUpperCase()}</div></div>
-                    <div><div className="k">Count</div><div className="v">{cur.item.files}</div></div>
+                    <div><div className="k">Count</div><div className="v">{fmtNum(cur.item.files)}</div></div>
                   </div>
                   {cur.item.tags.length > 0 && (
                     <div className="lz-pv-tags">{cur.item.tags.slice(0, 5).map((tg) => <span key={tg} className="lz-pv-tag">{tg}</span>)}</div>

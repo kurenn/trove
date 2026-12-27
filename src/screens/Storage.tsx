@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { Icon } from "../components/Icons";
 import { useApp } from "../lib/store";
 import { isTauri, api, pickFolder } from "../lib/tauri";
+import { fmtNum } from "../lib/format";
 import type { Library, LibSourceType, LibStatus, Route } from "../data/types";
 
 const LIB_SOURCES: { id: LibSourceType; ico: string; t: string; d: string }[] = [
@@ -128,7 +129,7 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
   return (
     <div className="content-inner fade-in" style={{ maxWidth: 880 }}>
       <div className="page-head">
-        <div><h1 className="page-title">Libraries</h1><p className="page-sub">Mounted folders Trove watches &amp; indexes · {libs.length} mounted · {totalModels} models</p></div>
+        <div><h1 className="page-title">Libraries</h1><p className="page-sub">Mounted folders Trove watches &amp; indexes · {fmtNum(libs.length)} mounted · {fmtNum(totalModels)} models</p></div>
         {!adding && <button className="btn btn-primary" onClick={() => setAdding(true)}><Icon name="plus" size={17} /> Mount folder</button>}
       </div>
 
@@ -195,8 +196,8 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
               </div>
               <div className="file-sub" style={{ marginTop: 3 }}>{libType(lib.type)} · {lib.path}</div>
               <div className="muted" style={{ fontSize: 12.5, marginTop: 6, display: "flex", gap: 16 }}>
-                <span><Icon name="cube" size={13} style={{ verticalAlign: "-2px" }} /> {lib.models} models</span>
-                <span>{lib.files} files</span>
+                <span><Icon name="cube" size={13} style={{ verticalAlign: "-2px" }} /> {fmtNum(lib.models)} models</span>
+                <span>{fmtNum(lib.files)} files</span>
                 <span className="faint">scanned {lib.last}</span>
               </div>
               {lib.status === "error" && (

@@ -4,6 +4,8 @@
    and the answer to that text. The text in the box is a separate field, and while
    the two differ the list is pending: it stays, dimmed, and opens nothing. */
 
+import { fmtNum } from "./format";
+
 export type Settled =
   | { query: string; by: "client" }                // client filter answers it: mock, under 3 characters, empty
   | { query: string; by: "index"; ids: string[] }  // the backend's ranked ids for exactly `query`
@@ -33,9 +35,9 @@ export function searchStatus(view: SearchView, count: number): string {
   if (view.pending) return "Searching…";
   const q = view.listQuery;
   if (q === "") return "";
-  if (view.failed) return `Search failed. Showing ${count} ${count === 1 ? "match" : "matches"} by name, tag, creator, collection or folder for “${q}”.`;
+  if (view.failed) return `Search failed. Showing ${fmtNum(count)} ${count === 1 ? "match" : "matches"} by name, tag, creator, collection or folder for “${q}”.`;
   if (count === 0) return `No matches for “${q}”.`;
-  return `${count} ${count === 1 ? "result" : "results"} for “${q}”.`;
+  return `${fmtNum(count)} ${count === 1 ? "result" : "results"} for “${q}”.`;
 }
 
 export type KeyFocus = "box" | "row" | "control" | "none";

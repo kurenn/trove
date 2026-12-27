@@ -4,6 +4,7 @@ import { Icon, Logo, Avatar } from "./Icons";
 import { useDataset } from "../data/dataset";
 import { useApp } from "../lib/store";
 import { api } from "../lib/tauri";
+import { fmtNum } from "../lib/format";
 import type { Route } from "../data/types";
 
 /** Live indexing indicator — visible from any screen while a scan runs. */
@@ -22,8 +23,8 @@ function IndexingCard() {
       </div>
       <div className="index-sub">
         {previews
-          ? `${scan.files.toLocaleString()} previews`
-          : `${scan.files.toLocaleString()} files · ${scan.models.toLocaleString()} models`}
+          ? `${fmtNum(scan.files)} previews`
+          : `${fmtNum(scan.files)} files · ${fmtNum(scan.models)} models`}
       </div>
       <div className={"index-bar" + (previews ? " indet" : "")}>
         <i style={previews ? undefined : { width: `${pct}%` }} />
@@ -60,14 +61,14 @@ export function Sidebar() {
         {items.map((it) => (
           <button key={it.id} className={"nav-item" + (route.name === it.id ? " is-active" : "")} onClick={() => nav({ name: it.id } as Route)}>
             <Icon name={it.icon} size={19} />{it.label}
-            {it.count != null && <span className="count">{it.count}</span>}
+            {it.count != null && <span className="count">{fmtNum(it.count)}</span>}
           </button>
         ))}
         <div className="nav-section">Collections</div>
         {S.COLLECTIONS.slice(0, 4).map((c) => (
           <button key={c.id} className="nav-item" onClick={() => nav({ name: "collection", id: c.id })}>
             <span style={{ width: 10, height: 10, borderRadius: 3, background: c.tone, flexShrink: 0 }} />{c.name}
-            <span className="count">{c.count}</span>
+            <span className="count">{c.count != null && fmtNum(c.count)}</span>
           </button>
         ))}
       </nav>

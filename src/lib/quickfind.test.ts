@@ -116,6 +116,10 @@ describe("Quick Find reducer", () => {
     expect([idle,a,b,c,d,e].map(qfStatus), "[qf/status]")
       .toEqual(["", "Searching…", "Searching…", "2 results", "1 result", "Search failed"]);
   });
+  it("groups thousands in the result count", () => {
+    const many = { files: Array.from({ length: 1542 }, () => RA.files[0]), folders: [] };
+    expect(qfStatus(answer(type(qfInit(false), "dra"), many)), "[qf/status-thousands]").toBe("1,542 results");
+  });
   it("distinguishes real pointer movement", () => {
     expect([realMove(null, 1, 2), realMove([1, 2], 1, 2), realMove([1, 2], 2, 2), realMove([1, 2], 1, 3)], "[qf/move-real]")
       .toEqual([false, false, true, true]);

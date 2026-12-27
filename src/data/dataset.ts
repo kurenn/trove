@@ -3,6 +3,7 @@
    the current snapshot via the store, so they stay valid as data swaps. */
 
 import { useApp } from "../lib/store";
+import { fmtNum } from "../lib/format";
 import type { Dataset, Model, ModelFile, Plate, Filters, GeometryKey, Library, PrintStatus } from "./types";
 
 /** Reactive hook — re-renders when the dataset changes (mock → Rust index). */
@@ -70,7 +71,7 @@ export function plateProject(m: Model, selectedFiles: ModelFile[] = []): ModelFi
 export const plateLabel = (p: Plate) => p.name || `Plate ${p.index}`;
 export const plateAriaLabel = (p: Plate) => p.name ? `${p.name}, plate ${p.index}` : `Plate ${p.index}`;
 export const platesSummary = (plates: Plate[]): string | null =>
-  plates.length ? `${plates.filter((p) => p.printed).length} of ${plates.length} printed` : null;
+  plates.length ? `${fmtNum(plates.filter((p) => p.printed).length)} of ${fmtNum(plates.length)} printed` : null;
 
 /** Counts of set statuses for the print-status facet. */
 export function countPrintStatuses(models: Model[]): Record<Exclude<PrintStatus, "">, number> {
@@ -83,13 +84,13 @@ export function countPrintStatuses(models: Model[]): Record<Exclude<PrintStatus,
 }
 
 export function fmtSize(bytes: number): string {
-  if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + " MB";
-  if (bytes >= 1e3) return Math.round(bytes / 1e3) + " KB";
-  return bytes + " B";
+  if (bytes >= 1e6) return (bytes / 1e6).toFixed(1).replace(/^\d+/, (i) => fmtNum(+i)) + " MB";
+  if (bytes >= 1e3) return fmtNum(Math.round(bytes / 1e3)) + " KB";
+  return fmtNum(bytes) + " B";
 }
 
 /** "1 model" / "3 models" — correct pluralization for counts. */
-export const nModels = (n: number) => `${n} model${n === 1 ? "" : "s"}`;
+export const nModels = (n: number) => `${fmtNum(n)} model${n === 1 ? "" : "s"}`;
 
 export function fmtDate(iso: string): string {
   const d = new Date(iso);

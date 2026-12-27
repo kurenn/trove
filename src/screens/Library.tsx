@@ -8,6 +8,7 @@ import { useDataset, applyFilters, printStatusLabel } from "../data/dataset";
 import { DEFAULT_FILTERS } from "../data/types";
 import { useApp } from "../lib/store";
 import { searchView } from "../lib/search";
+import { fmtNum } from "../lib/format";
 import type { Filters, Model } from "../data/types";
 
 export function LibraryScreen() {
@@ -46,11 +47,11 @@ export function LibraryScreen() {
       <div className="page-head">
         <div>
           <h1 className="page-title">Library</h1>
-          <p className="page-sub">{S.stats.models} models · {S.stats.files} files · {S.stats.filament}g of filament catalogued</p>
+          <p className="page-sub">{fmtNum(S.stats.models)} models · {fmtNum(S.stats.files)} files · {fmtNum(S.stats.filament)}g of filament catalogued</p>
         </div>
         <div className="stat-row" style={{ maxWidth: 360 }}>
-          <div className="stat"><div className="v">{S.CREATORS.length}</div><div className="k">creators</div></div>
-          <div className="stat"><div className="v">{S.COLLECTIONS.length}</div><div className="k">collections</div></div>
+          <div className="stat"><div className="v">{fmtNum(S.CREATORS.length)}</div><div className="k">creators</div></div>
+          <div className="stat"><div className="v">{fmtNum(S.COLLECTIONS.length)}</div><div className="k">collections</div></div>
         </div>
       </div>
 

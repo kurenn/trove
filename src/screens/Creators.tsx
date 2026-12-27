@@ -5,6 +5,7 @@ import { Icon, Avatar } from "../components/Icons";
 import { ModelResults } from "../components/cards";
 import { useDataset, creatorById, nModels } from "../data/dataset";
 import { useApp } from "../lib/store";
+import { fmtNum } from "../lib/format";
 import type { Model } from "../data/types";
 
 export function CreatorsScreen() {
@@ -12,7 +13,7 @@ export function CreatorsScreen() {
   const S = useDataset();
   return (
     <div className="content-inner fade-in">
-      <div className="page-head"><div><h1 className="page-title">Creators</h1><p className="page-sub">{S.CREATORS.length} designers in your library</p></div></div>
+      <div className="page-head"><div><h1 className="page-title">Creators</h1><p className="page-sub">{fmtNum(S.CREATORS.length)} designers in your library</p></div></div>
       <div className="tile-grid">
         {S.CREATORS.map((c) => (
           <div key={c.id} className="creator-card" onClick={() => nav({ name: "creator", id: c.id })}>
