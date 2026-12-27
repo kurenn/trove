@@ -10,6 +10,7 @@ import {
   searchView, searchStatus, cmdkEnter, settleOpens, highlightIndex, keepChosen,
   moveChosen, realMove, SR_ONLY, type KeyFocus,
 } from "../lib/search";
+import { fmtNum } from "../lib/format";
 import type { Model, Creator, Collection } from "../data/types";
 
 type FlatItem =
@@ -211,7 +212,7 @@ export function SearchModal() {
                 <div className="list-name" style={{ fontSize: 14 }}>{m.name}</div>
                 <div className="list-sub">{creatorById(m.creator)?.name ?? "Unknown"} · {m.tags.slice(0, 3).join(", ")}</div>
               </div>
-              {m.parts.length > 1 && <span className="card-tag-mini">{m.parts.length} parts</span>}
+              {m.parts.length > 1 && <span className="card-tag-mini">{fmtNum(m.parts.length)} parts</span>}
               <Icon name="arrowRight" size={16} style={{ color: "var(--ink-3)" }} />
             </button>
           ))}

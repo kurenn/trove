@@ -78,6 +78,22 @@ describe("searchStatus", () => {
   });
 });
 
+describe("searchStatus with large counts", () => {
+  it("groups thousands, and stays singular for one", () => {
+    const ready = searchView("dragon", indexed("dragon"));
+    const fallback = searchView("dragon", { query: "dragon", by: "fallback" });
+    expect(
+      [searchStatus(ready, 1542), searchStatus(ready, 1), searchStatus(fallback, 1542), searchStatus(fallback, 1)],
+      "[status/thousands]",
+    ).toEqual([
+      "1,542 results for “dragon”.",
+      "1 result for “dragon”.",
+      "Search failed. Showing 1,542 matches by name, tag, creator, collection or folder for “dragon”.",
+      "Search failed. Showing 1 match by name, tag, creator, collection or folder for “dragon”.",
+    ]);
+  });
+});
+
 describe("cmdkEnter", () => {
   it("leaves a plain Enter on a control to that control", () => {
     expect(

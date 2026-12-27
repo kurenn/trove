@@ -6,6 +6,7 @@ import type { Route, Dataset, Library, Model, ModelFile, Plate, PrintStatus } fr
 import { MOCK_DATASET, mockPlates, mockSetPlatePrinted } from "../data/mock";
 import { isTauri, api, loadConvert } from "./tauri";
 import { searchKey, needsIndex, type Settled } from "./search";
+import { fmtNum } from "./format";
 
 export type Phase = "setup" | "app";
 
@@ -352,7 +353,7 @@ export const useApp = create<AppState>((set, get) => ({
     // no-op/background rescans silent (no more phantom "Indexed N" spam).
     if (p.done && !p.cancelled && p.changed > 0) {
       const lib = get().libraries.find((l) => l.id === p.libId);
-      get().toast(`Indexed ${lib?.models ?? 0} model${(lib?.models ?? 0) === 1 ? "" : "s"}`);
+      get().toast(`Indexed ${fmtNum(lib?.models ?? 0)} model${(lib?.models ?? 0) === 1 ? "" : "s"}`);
     }
   },
   refresh: async () => {

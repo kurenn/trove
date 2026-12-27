@@ -3,6 +3,10 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
+## [Unreleased]
+### Fixed
+- **Large numbers are easier to read.** Counts, sizes and dimensions now use a comma for thousands, so 1542 reads 1,542.
+
 ## [2.3.0]
 ### Added
 - **Keep track of what you want to print.** Mark a model **To print** or **Printed**, see its status on cards and lists, and filter your library by status. Your choice stays through rescans.

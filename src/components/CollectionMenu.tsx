@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Icon, Tag } from "./Icons";
 import { useDataset } from "../data/dataset";
 import { useApp } from "../lib/store";
+import { fmtNum } from "../lib/format";
 import type { Collection, Model } from "../data/types";
 
 export function CollectionMenu({ model }: { model: Model }) {
@@ -61,7 +62,7 @@ export function CollectionMenu({ model }: { model: Model }) {
                 <button key={c.id} className={"collmenu-item" + (isMember(c) ? " is-member" : "")} onClick={() => toggle(c)}>
                   <Icon name={isMember(c) ? "check" : "layers"} size={16} />
                   <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.name}</span>
-                  <span className="faint" style={{ fontSize: 11.5 }}>{c.count ?? 0}</span>
+                  <span className="faint" style={{ fontSize: 11.5 }}>{fmtNum(c.count ?? 0)}</span>
                 </button>
               ))}
               {userColls.length > 0 && <div className="collmenu-sep" />}

@@ -11,6 +11,7 @@ import { Icon } from "./Icons";
 import { useApp } from "../lib/store";
 import { api, isTauri } from "../lib/tauri";
 import { librariesNeedingReindex } from "../data/dataset";
+import { fmtNum } from "../lib/format";
 
 export function ReindexBanner() {
   const libraries = useApp((s) => s.libraries);
@@ -36,7 +37,7 @@ export function ReindexBanner() {
     }
   };
 
-  const target = stale.length === 1 ? <b>{stale[0].name}</b> : <>your <b>{stale.length} libraries</b></>;
+  const target = stale.length === 1 ? <b>{stale[0].name}</b> : <>your <b>{fmtNum(stale.length)} libraries</b></>;
 
   return (
     <div className="update-banner" role="status">

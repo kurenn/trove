@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon, Logo, Avatar } from "../components/Icons";
 import { useDataset } from "../data/dataset";
 import { useApp } from "../lib/store";
+import { fmtNum } from "../lib/format";
 import { isTauri, api, pickFolder } from "../lib/tauri";
 import { ShortcutField } from "../components/ShortcutField";
 
@@ -271,9 +272,9 @@ export function SetupWizard({ onDone, onSkip }: { onDone: (name: string) => void
                 {done && (
                   <>
                     <div className="stat-row">
-                      <div className="stat"><div className="v">{S.stats.models}</div><div className="k">models found</div></div>
-                      <div className="stat"><div className="v">{S.stats.files}</div><div className="k">files</div></div>
-                      <div className="stat"><div className="v">{S.ALL_TAGS.length}</div><div className="k">tags created</div></div>
+                      <div className="stat"><div className="v">{fmtNum(S.stats.models)}</div><div className="k">models found</div></div>
+                      <div className="stat"><div className="v">{fmtNum(S.stats.files)}</div><div className="k">files</div></div>
+                      <div className="stat"><div className="v">{fmtNum(S.ALL_TAGS.length)}</div><div className="k">tags created</div></div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 18, padding: "12px 14px", borderRadius: "var(--r-md)", background: "var(--surface-2)" }}>
                       <span style={{ fontSize: 13.5 }}>

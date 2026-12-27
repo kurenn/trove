@@ -2,6 +2,7 @@
    Generations distinguish each request; only qfTarget yields a row to act on. */
 
 import type { QuickFile, QuickFolder, QuickResults } from "../data/types";
+import { fmtNum } from "./format";
 
 export type QfRow = { k: "file"; item: QuickFile } | { k: "folder"; item: QuickFolder };
 export interface QfState {
@@ -74,7 +75,7 @@ export function qfStatus(s: QfState): string {
   if (phase === "pending") return "Searching…";
   if (phase === "failed") return "Search failed";
   const count = qfRows(s).length;
-  return `${count} result${count === 1 ? "" : "s"}`;
+  return `${fmtNum(count)} result${count === 1 ? "" : "s"}`;
 }
 export function qfEnter(k: { composing: boolean; repeat: boolean }, focus: KeyFocus): "native" | "ignore" | "open" {
   if (k.composing || k.repeat) return "ignore";

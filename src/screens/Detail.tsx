@@ -8,6 +8,7 @@ import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, f
 import { CollectionMenu } from "../components/CollectionMenu";
 import { useApp } from "../lib/store";
 import { isTauri, revealInManager, copyText } from "../lib/tauri";
+import { fmtNum } from "../lib/format";
 import type { Creator, Model, ModelFile, PrintStatus } from "../data/types";
 
 const UNKNOWN_CREATOR: Creator = { id: "", name: "Unknown", handle: "", models: 0, blurb: "", tone: "var(--ink-3)" };
@@ -100,7 +101,7 @@ export function DetailScreen({ model }: { model: Model }) {
   const blendOnly = !renderable && sourceFiles.some((f) => f.type === "blend");
   // Real bounds from the loaded mesh take priority over the demo volume estimate.
   const dims = realDims ?? modelDims(m);
-  const dimVal = (n: number) => (n ? n : "—");
+  const dimVal = (n: number) => (n ? fmtNum(n) : "—");
   const isFav = fav.includes(m.id);
   const sims = similar(m);
 
@@ -213,7 +214,7 @@ export function DetailScreen({ model }: { model: Model }) {
 
           {sourceFiles.length > 0 &&
             <div className="panel">
-              <div className="panel-h"><Icon name="folder" size={18} /> Project &amp; source files <span className="faint" style={{ fontWeight: 500, marginLeft: 4 }}>{sourceFiles.length}</span></div>
+              <div className="panel-h"><Icon name="folder" size={18} /> Project &amp; source files <span className="faint" style={{ fontWeight: 500, marginLeft: 4 }}>{fmtNum(sourceFiles.length)}</span></div>
               {sourceFiles.map((f) =>
                 <button key={f.path || f.name} className="part-row" onClick={() => revealFile(f.path)} title="Reveal in folder">
                   <div className="file-ico">{f.type.toUpperCase()}</div>
@@ -283,7 +284,7 @@ export function DetailScreen({ model }: { model: Model }) {
                       <span className="plate-label">{plateLabel(p)}</span>
                     </label>;
                   })}</div>)}
-              {currentPlates.state === "ready" && currentPlates.truncated && <p className="plate-note">Showing the first {currentPlates.items.length} plates</p>}
+              {currentPlates.state === "ready" && currentPlates.truncated && <p className="plate-note">Showing the first {fmtNum(currentPlates.items.length)} plates</p>}
               {currentPlates.state === "ready" && currentPlates.previewsSkipped && <p className="plate-note">Some previews were skipped to keep this quick.</p>}
             </div>
           )}
@@ -294,7 +295,7 @@ export function DetailScreen({ model }: { model: Model }) {
           </div>
 
           <div className="panel">
-            <div className="panel-h"><Icon name="cube" size={18} /> {partCount > 1 ? "Parts" : "Part"} <span className="faint" style={{ fontWeight: 500, marginLeft: 4 }}>{partCount}</span>
+            <div className="panel-h"><Icon name="cube" size={18} /> {partCount > 1 ? "Parts" : "Part"} <span className="faint" style={{ fontWeight: 500, marginLeft: 4 }}>{fmtNum(partCount)}</span>
               {partCount > 1 && !hydrating && <span className="faint" style={{ fontWeight: 500, fontSize: 12.5, marginLeft: "auto" }}>tap to view</span>}
             </div>
             <div className="part-list">
@@ -315,7 +316,7 @@ export function DetailScreen({ model }: { model: Model }) {
             </div>
             {parts.length > PART_CAP &&
               <button className="btn btn-sm" style={{ width: "100%", marginTop: 8 }} onClick={() => setShowAllParts((v) => !v)}>
-                {showAllParts ? "Show fewer" : `Show all ${parts.length} parts`}
+                {showAllParts ? "Show fewer" : `Show all ${fmtNum(parts.length)} parts`}
               </button>
             }
             {m.extras && m.extras.length > 0 &&
