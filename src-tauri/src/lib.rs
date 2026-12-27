@@ -55,6 +55,8 @@ pub fn run() {
             let conn = db::open(&dir.join("trove.db")).expect("failed to open trove.db");
             app.manage(Db(Mutex::new(conn)));
             app.manage(index::ScanFlags::default());
+            let handle = app.handle().clone();
+            std::thread::spawn(move || index::repair_thumbnails_at_startup(&handle));
 
             // Clear any libraries left stuck in 'scanning' from a prior crash, and
             // upgrade the Quick Find index once if its content changed (folder-path
