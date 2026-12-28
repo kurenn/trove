@@ -8,6 +8,7 @@ import { ModelResults } from "../components/cards";
 import { useDataset, collectionById, applyFilters, nModels, isReal } from "../data/dataset";
 import { DEFAULT_FILTERS } from "../data/types";
 import { useApp } from "../lib/store";
+import { fmtNum } from "../lib/format";
 import type { Collection, Filters, Model } from "../data/types";
 
 /** Models belonging to a collection — explicit membership for user collections,
@@ -72,7 +73,7 @@ export function CollectionsScreen() {
   return (
     <div className="content-inner fade-in">
       <div className="page-head">
-        <div><h1 className="page-title">Collections</h1><p className="page-sub">{S.COLLECTIONS.length} curated groups</p></div>
+        <div><h1 className="page-title">Collections</h1><p className="page-sub">{fmtNum(S.COLLECTIONS.length)} curated groups</p></div>
         <button className="btn btn-primary" onClick={() => setCreating(true)}><Icon name="plus" size={17} /> New collection</button>
       </div>
       {S.COLLECTIONS.length === 0 ? (

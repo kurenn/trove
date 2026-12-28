@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { SLICERS, slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary } from "./dataset";
+import { SLICERS, slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary, fmtSize, nModels } from "./dataset";
+import { fmtNum } from "../lib/format";
 import { useApp } from "../lib/store";
 import { MOCK_DATASET } from "./mock";
 import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
@@ -468,5 +469,19 @@ describe("similar", () => {
     const me = model({ id: "me", name: "Odd One", tags: ["3mf"] });
     seed([me, model({ id: "x", name: "Dice Tower", tags: ["3mf"] })]);
     expect(similar(me)).toEqual([]);
+  });
+});
+
+describe("number formatting", () => {
+  it("groups thousands with a comma and never changes the value", () => {
+    expect([0, 999, 1542, 1234567, 12.345, 1542.125].map(fmtNum), "[num/group]")
+      .toEqual(["0", "999", "1,542", "1,234,567", "12.345", "1,542.125"]);
+  });
+  it("formats the number inside a size, keeping units, thresholds and the one decimal", () => {
+    expect([1542300000, 1542000000, 4200000, 2000, 512, 999999].map(fmtSize), "[num/size]")
+      .toEqual(["1,542.3 MB", "1,542.0 MB", "4.2 MB", "2 KB", "512 B", "1,000 KB"]);
+  });
+  it("formats a model count and keeps the plural rule", () => {
+    expect([1, 1542].map(nModels), "[num/models]").toEqual(["1 model", "1,542 models"]);
   });
 });

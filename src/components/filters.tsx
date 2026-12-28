@@ -3,6 +3,7 @@
 import { useId, useMemo, useState, type ReactNode, type Dispatch, type SetStateAction } from "react";
 import { Icon } from "./Icons";
 import { useDataset, PRINT_STATUSES, countPrintStatuses } from "../data/dataset";
+import { fmtNum } from "../lib/format";
 import type { Filters, Model, PrintStatus } from "../data/types";
 
 /** A collapsible filter group. Starts collapsed so the panel opens as a short
@@ -59,7 +60,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
           <label key={st.id} className="check">
             <input type="checkbox" checked={f.status.includes(st.id)} onChange={() => toggleStatus(st.id)} />
             <span className="box"><Icon name="check" size={13} /></span>{st.label}
-            <span className="ct">{statusCounts[st.id]}</span>
+            <span className="ct">{fmtNum(statusCounts[st.id])}</span>
           </label>
         ))}
       </FacetGroup>
@@ -67,7 +68,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
         <label className="check">
           <input type="checkbox" checked={f.supportFree} onChange={() => setF((s) => ({ ...s, supportFree: !s.supportFree }))} />
           <span className="box"><Icon name="check" size={13} /></span>Support-free only
-          <span className="ct">{counts.supportFree}</span>
+          <span className="ct">{fmtNum(counts.supportFree)}</span>
         </label>
       </FacetGroup>
       <FacetGroup title="Tags" defaultOpen={f.tags.length > 0}>
@@ -75,7 +76,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
           <label key={t} className="check">
             <input type="checkbox" checked={f.tags.includes(t)} onChange={() => toggle("tags", t)} />
             <span className="box"><Icon name="check" size={13} /></span>{t}
-            <span className="ct">{counts.tags[t] ?? 0}</span>
+            <span className="ct">{fmtNum(counts.tags[t] ?? 0)}</span>
           </label>
         ))}
       </FacetGroup>
@@ -84,7 +85,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
           <label key={t} className="check">
             <input type="checkbox" checked={f.types.includes(t)} onChange={() => toggle("types", t)} />
             <span className="box"><Icon name="check" size={13} /></span><span className="spool-mono" style={{ textTransform: "uppercase" }}>{t}</span>
-            <span className="ct">{counts.types[t] ?? 0}</span>
+            <span className="ct">{fmtNum(counts.types[t] ?? 0)}</span>
           </label>
         ))}
       </FacetGroup>
@@ -93,7 +94,7 @@ export function FiltersPanel({ f, setF, models }: FiltersPanelProps) {
           <label key={t} className="check">
             <input type="checkbox" checked={f.licenses.includes(t)} onChange={() => toggle("licenses", t)} />
             <span className="box"><Icon name="check" size={13} /></span>{t}
-            <span className="ct">{counts.licenses[t] ?? 0}</span>
+            <span className="ct">{fmtNum(counts.licenses[t] ?? 0)}</span>
           </label>
         ))}
       </FacetGroup>
@@ -113,7 +114,7 @@ interface ToolbarProps {
 export function Toolbar({ view, setView, count, onToggleFilters, showFilters, hideFilterToggle }: ToolbarProps) {
   return (
     <div className="list-toolbar">
-      <span className="result-count">{count} model{count !== 1 ? "s" : ""}</span>
+      <span className="result-count">{fmtNum(count)} model{count !== 1 ? "s" : ""}</span>
       {!hideFilterToggle && (
         <button className="btn btn-sm" onClick={onToggleFilters}>
           <Icon name="filter" size={16} /> {showFilters ? "Hide" : "Filters"}

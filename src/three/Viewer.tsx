@@ -55,6 +55,17 @@ const ThumbFactory = (() => {
 
 export { ThumbFactory };
 
+// Retry the same cache URL when a refreshed dataset announces rebuilt previews.
+export function useImageFallback(url: string | undefined) {
+  const data = useApp((s) => s.data);
+  const [failed, setFailed] = useState<{ url: string | undefined; data: typeof data }>();
+  useEffect(() => { setFailed(undefined); }, [url, data]);
+  return {
+    url: failed && failed.url === url && failed.data === data ? undefined : url,
+    onError: () => setFailed({ url, data }),
+  };
+}
+
 interface ThumbProps {
   geometry: GeometryKey;
   color: string;
@@ -89,11 +100,11 @@ export function Thumb({ geometry, color, thumb, modelId, real, className, style 
     });
     return () => { cancelled = true; cancelAnimationFrame(raf); };
   }, [geometry, color, ready, procedural]);
-  const url = ready ?? proc;
+  const { url, onError } = useImageFallback(ready ?? proc ?? undefined);
   return (
     <div className={"spool-thumb " + (className || "")} style={style}>
       {url
-        ? <img src={url} alt="" draggable={false} loading="lazy" />
+        ? <img src={url} onError={onError} alt="" draggable={false} loading="lazy" />
         : <span className="spool-thumb-ph-icon" style={{ color }}><Icon name="cube" size={30} /></span>}
     </div>
   );
@@ -130,6 +141,7 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
   });
   const [status, setStatus] = useState<"ok" | "loading" | "error">("ok");
   const [errMsg, setErrMsg] = useState<string | undefined>();
+  const fallback = useImageFallback(fallbackImage);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -264,8 +276,8 @@ export function Viewer3D({ geometry, color, mode, autoRotate = true, filePath, f
   return (
     <div ref={mountRef} className="spool-viewer-canvas">
       {status === "loading" && <div className="viewer-loading"><Icon name="refresh" size={18} style={{ animation: "spin 1s linear infinite" }} /> loading mesh…</div>}
-      {status === "error" && (fallbackImage
-        ? <div className="viewer-fallback"><img src={fallbackImage} alt="" draggable={false} /><span className="viewer-fallback-tag">{fallbackTag(errMsg)}</span></div>
+      {status === "error" && (fallback.url
+        ? <div className="viewer-fallback"><img src={fallback.url} onError={fallback.onError} alt="" draggable={false} /><span className="viewer-fallback-tag">{fallbackTag(errMsg)}</span></div>
         : <div className="viewer-error"><Icon name="cube" size={26} style={{ opacity: 0.4 }} /><span>Couldn't render a preview for this file.</span></div>
       )}
     </div>

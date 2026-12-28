@@ -22,6 +22,107 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-27 — macOS builds are signed and notarized with a pinned Developer ID
+
+**Decision:** Release builds are signed with the maintainer's Developer ID and
+notarized. The identity and team ID are pinned in `release.yml`. A release stops
+before the draft if an Apple secret is missing, and fails if a finished macOS app
+isn't signed by that team, or the app or its `.dmg` has no notarization ticket.
+Tauri notarizes only the app, so the workflow notarizes the `.dmg` itself.
+Publish a draft only if the whole run is green; otherwise delete it, because files
+are uploaded before they are checked.
+**Because:** An unsigned download says "Trove is damaged", the worst first
+impression for an app people trust with their files. The cost that deferred this is
+gone: the Developer account now exists and already signs Trawl.
+**Rejected:** Falling back to an unsigned build when secrets are missing, because it
+would ship the "damaged" dialog again without anyone noticing.
+**Unsure about:** Upkeep. The certificate expires on 2027-12-13, and the notarization
+password stops working if the Apple account password changes. Either blocks releases,
+not installed copies.
+**Affects:** `.github/workflows/release.yml`, `.github/release-footer.md`, install docs.
+Supersedes "Unnotarized macOS builds, deliberately".
+
+## 2026-12-27 — Recorded thumbnails count only while the cache file exists
+
+**Decision:** Clear missing thumbnail paths at launch or after scans, and rebuild
+previews when possible. Keep unfinished work pending after cancellation, an
+unreachable root, or a cache/database save failure.
+**Because:** Cache cleanup can leave thousands of broken paths. Startup repair is
+not a rescan: it does no walk. When work is pending and the root is reachable,
+it reads sources for models without thumbnails, including older failed previews.
+**Rejected:** `app_data_dir` would put rebuildable images into backups; checking
+files on every dataset read adds repeated I/O; forced reindex walks everything.
+**Unsure about:** A source that can no longer render shows a placeholder and is
+retried by later scans or another pending repair.
+**Affects:** `index.rs`, startup setup, and thumbnail presentation.
+
+---
+
+## 2026-12-24 — A search list carries the text it answers; a pending list stays, dimmed, and opens nothing
+
+**Decision:** Keep the answered text and its results together, separate from the
+text in the box. While a new answer is pending, keep the old list dimmed and do
+not open its rows. In Cmd-K, Enter in the box can wait for a successful answer;
+in Quick Find it does nothing until ready. A focused button that is not a result
+row keeps its own Enter.
+The 2026-12-24 ranking decision determines order; this one determines which text
+a list answers.
+**Because:** A late answer can otherwise overwrite a newer search, and old IDs
+can be used with new text. A temporary client list can have different members
+and order from the ranked answer.
+**Rejected:** Blanking the list or showing a spinner for each search — flicker.
+Showing the client list first — a jump in members and order. Announcing every
+keystroke — noise. No waiting Enter in Cmd-K — the debounce would swallow Enter
+after most fast queries, and a route change is undone by Back. A waiting Enter in
+Quick Find — it hands a file to another program, which cannot be undone. `inert`
+on the pending list — it hides the busy cue and drops focus. Disabling result
+buttons — a disabled button cannot be reached with Tab. Moving focus from row to
+row — sending it back to the text box is one smaller rule. A development switch
+in the app for slow and failing searches — test code would ship.
+**Unsure about:** After a scrolled list shrank, headless Chrome showed one frame
+without a card in each of 12 runs before this change and in none of 12 with it;
+the script reads the layout, not the painted picture. WebKit was not measured.
+The order of blur, hide and show in the native app was not checked.
+**Affects:** `setQuery` and `reissue` in `src/lib/store.ts`, `searchView` in
+`src/lib/search.ts`, `SearchGrid` and `ScrollTopOn` in `src/components/SearchGrid.tsx`,
+`SearchModal` in `src/components/SearchModal.tsx`, `LibraryScreen` in
+`src/screens/Library.tsx`, `SearchScreen` in `src/screens/Search.tsx`, `Launcher`
+in `src/Launcher.tsx`, `qfReduce` and `qfTarget` in `src/lib/quickfind.ts`, and
+`computeWindow` in `src/components/virtual.ts`. A future collection rename must
+call `reissue()`.
+
+## 2026-12-24 — Rank models in memory by name; use FTS for Quick Find files
+
+**Decision:** Keep one search entry per model and rank name matches first. Literal
+matches use the query's significant terms within one model; a gated name-only
+pass can allow one edit. A separate read-only connection reuses a snapshot when
+its check began after the search arrived, or when `PRAGMA data_version` is
+unchanged. For searches of at least three characters, Quick Find file results
+still use literal FTS matching. This widens "A multi-word query is
+AND-of-quoted-words" (2026-08-31) from one row to one model for model results;
+file results keep the old rule. It also keeps the library-relative path rule
+from "FTS rows index the library-relative path" (2026-08-31) for the snapshot.
+**Because:** An exact name ranked 141st of 251 behind file rows. Hyphens,
+joined words and a wrong letter could hide a name. A writer can forget an
+invalidation call, leaving stale results. Rebuilding for every search can pile
+up while previews are written.
+**Rejected:** A model-level FTS table needs a schema and version change and
+still needs a re-ranker. OR-joining loses precision. Per-writer invalidation
+can be missed; `update_hook` reports only its own connection's writes, so it too
+would have to be wired into the writer side. Fuzzy paths and files could return
+unintended matches; always-on fuzzy matching adds noise. Serving an old snapshot
+during a rebuild can miss committed changes. A content fingerprint adds work to
+avoid rebuilds. Shorter names first within a tier put more targets in the top
+five in two measured sets (201 against 193 of 300, and 284 against 262 of 495),
+but moved the reported target from first to twenty-first in two prefix sets.
+**Unsure about:** Lock fairness under bursts: the wait, including the pause a
+search can meet while previews are written, is measured, not proven. Memory at
+ten times the library size, whether near matches need a label, and the read-only
+open on Windows remain open.
+**Affects:** `search.rs::Snapshot::rank`, `search_index.rs::SearchIndex`,
+`index.rs::search_model_ids`, `index.rs::quick_search`,
+`index.rs::reconcile_removed`, `index.rs::rebuild_fts_atomic`, `index.rs::do_scan`.
+
 ## 2026-12-16 — Programs are launched from a fixed table or a user-picked path, one operand, no shell, off the main thread
 
 **Decision:** The slicer choice is Bambu Studio or OrcaSlicer; CAD uses a program
@@ -399,6 +500,8 @@ MIT/self-hosted.
 dialog on first download, which is the worst possible first impression for a
 trust-dependent app. Worth revisiting on any real adoption signal.
 **Affects:** `.github/workflows/release.yml`, install docs, first-run UX.
+**Superseded** by "2026-12-27 — macOS builds are signed and notarized with a pinned
+Developer ID".
 
 ---
 
