@@ -115,8 +115,8 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
 - CI publishes a **draft**; go live with `gh release edit vX.Y.Z --draft=false --latest`
   — only after the user OKs. Signed updater artifacts + `latest.json` are produced
   automatically (signing keys live in repo Actions secrets — losing them breaks updates).
-- macOS builds are **unnotarized** → "damaged" on download; document
-  `xattr -dr com.apple.quarantine /Applications/Trove.app`. Real fix = notarization (paid).
+- macOS builds are **signed and notarized** by Apple since 2.3.2, the app and the `.dmg` both.
+  The Apple credentials live in repo Actions secrets; the release run stops if one is missing.
 
 ## The learning loop — run this on every task
 Before calling a piece of work "done," do one **rate → improve → re-rate** pass:
