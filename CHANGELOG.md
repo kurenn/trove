@@ -3,7 +3,7 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
-## [Unreleased]
+## [2.3.2]
 ### Changed
 - **Trove opens normally on a Mac.** macOS builds are now signed and notarized by Apple, so a fresh download no longer says "Trove is damaged" and needs no Terminal command. macOS may ask once more for access to your folders or network drive after this update.
 
