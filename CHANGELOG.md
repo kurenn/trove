@@ -11,6 +11,7 @@ The section for each version becomes that version's GitHub release notes.
 
 ### Fixed
 - **A model page no longer gets stuck loading.** If the library refreshed while a model was open, "Open folder" and "Copy path" stayed disabled until you left the page.
+- **No more "0 files" when you rescan.** The Libraries page dropped to 0 while a rescan ran, and could stay wrong when it found nothing new, was cancelled, or couldn't reach the folder. It now keeps the library's totals until the scan has new ones.
 
 ## [2.3.2]
 ### Changed
