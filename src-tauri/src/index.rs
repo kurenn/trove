@@ -13,14 +13,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
 /// Per-library cancellation flags so a scan can be stopped (e.g. on eject) and
 /// so a new scan supersedes an in-flight one for the same library.
 #[derive(Default)]
-pub struct ScanFlags(Mutex<HashMap<String, (Arc<AtomicBool>, bool)>>);
+pub struct ScanFlags(Mutex<HashMap<String, (Arc<AtomicBool>, bool)>>, Mutex<HashMap<String, Instant>>);
+
+pub(crate) enum WatchDecision { Claimed(Arc<AtomicBool>), Retry, Drop }
 
 impl ScanFlags {
     /// Cancel any running scan for `id` and hand back a fresh flag for a new one.
@@ -35,21 +37,37 @@ impl ScanFlags {
     }
     /// Claim an idle library without superseding a scan.
     fn try_claim(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        self.claim_idle(id, true)
+    }
+    /// Compare the Stop time and claim under the same active-map lock as Stop.
+    pub(crate) fn watcher_decision(&self, id: &str, event: Instant, exists: bool) -> WatchDecision {
+        let mut map = self.0.lock().unwrap();
+        if !exists || self.1.lock().unwrap().get(id).map_or(false, |stop| event <= *stop) { return WatchDecision::Drop; }
+        if map.contains_key(id) { return WatchDecision::Retry; }
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(id.to_string(), (flag.clone(), false));
+        WatchDecision::Claimed(flag)
+    }
+    fn claim_idle(&self, id: &str, repair: bool) -> Option<Arc<AtomicBool>> {
         let mut map = self.0.lock().unwrap();
         if map.contains_key(id) { return None; }
         let flag = Arc::new(AtomicBool::new(false));
-        map.insert(id.to_string(), (flag.clone(), true));
+        map.insert(id.to_string(), (flag.clone(), repair));
         Some(flag)
     }
-    fn release(&self, id: &str, flag: &Arc<AtomicBool>) {
+    pub(crate) fn release(&self, id: &str, flag: &Arc<AtomicBool>) {
         let mut map = self.0.lock().unwrap();
         if map.get(id).map_or(false, |(current, _)| Arc::ptr_eq(current, flag)) {
             map.remove(id);
         }
     }
-    fn cancel(&self, id: &str) -> bool {
-        if let Some((f, repair)) = self.0.lock().unwrap().get(id) {
+    fn cancel(&self, id: &str, stop: Option<Instant>) -> bool {
+        let map = self.0.lock().unwrap();
+        if let Some((f, repair)) = map.get(id) {
             f.store(true, Ordering::SeqCst);
+            if let (false, Some(time)) = (*repair, stop) {
+                self.1.lock().unwrap().entry(id.to_string()).and_modify(|old| *old = (*old).max(time)).or_insert(time);
+            }
             *repair
         } else {
             false
@@ -849,14 +867,20 @@ fn flush_batch(db: &Mutex<Connection>, lib_id: &str, batch: &mut Vec<ModelRecord
     }
     if let Ok(mut conn) = db.lock() {
         if let Ok(tx) = conn.transaction() {
+            let (mut models, mut files) = (0, 0);
             for rec in batch.iter() {
                 let _ = tx.execute("DELETE FROM models WHERE id=?1", params![rec.id]);
                 if insert_record(&tx, lib_id, rec).is_ok() {
-                    let (m, f) = counters.get();
-                    counters.set((m + 1, f + rec.file_count));
+                    models += 1;
+                    files += rec.file_count;
                 }
             }
-            let _ = tx.commit();
+            // If marking fails, drop the transaction rather than commit rows
+            // whose missing previews would never be repaired after a crash.
+            if (models == 0 || set_thumbs_pending(&tx, lib_id).is_ok()) && tx.commit().is_ok() {
+                let (m, f) = counters.get();
+                counters.set((m + models, f + files));
+            }
         }
     }
     batch.clear();
@@ -1045,6 +1069,31 @@ fn reconcile_removed(conn: &Connection, lib_id: &str, seen: &HashSet<String>) ->
     Ok(removed)
 }
 
+/// Reconcile only if the scan still owns its work after obtaining the DB lock.
+fn reconcile_scan(db: &Mutex<Connection>, lib_id: &str, seen: &HashSet<String>, cancel: &AtomicBool) -> rusqlite::Result<Option<u32>> {
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if cancel.load(Ordering::SeqCst) { return Ok(None); }
+    reconcile_removed(&conn, lib_id, seen).map(Some)
+}
+
+/// Write status and version independently unless this scan was stopped.
+fn finish_scan_index(db: &Mutex<Connection>, lib_id: &str, watch_on: bool, cancel: &AtomicBool) -> bool {
+    if let Ok(conn) = db.lock() {
+        if cancel.load(Ordering::SeqCst) { return false; }
+        if let Err(e) = conn.execute(
+            "UPDATE libraries SET status=?2, last='just now' WHERE id=?1",
+            params![lib_id, if watch_on { "watching" } else { "idle" }],
+        ) { eprintln!("[scan] {lib_id}: couldn't write status: {e}"); }
+        if let Err(e) = conn.execute(
+            "INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+            params![format!("scan_version:{lib_id}"), SCAN_VERSION.to_string()],
+        ) { eprintln!("[scan] {lib_id}: couldn't write scan version: {e}"); }
+    } else {
+        eprintln!("[scan] {lib_id}: couldn't finish index: database lock poisoned");
+    }
+    true
+}
+
 /// `rebuild_fts` as one commit, so that Quick Find's own connection never sees the
 /// index between the delete and the inserts.
 fn rebuild_fts_atomic(conn: &Connection) -> rusqlite::Result<()> {
@@ -1061,6 +1110,67 @@ fn library_totals(conn: &Connection, lib_id: &str) -> rusqlite::Result<(u32, u32
     )
 }
 
+struct Phase3Result {
+    seen: HashSet<String>,
+    changed: u32,
+    written: u32,
+    cancelled: bool,
+}
+
+/// Compute outside the DB lock and persist complete rows in short batches.
+fn index_grouped_models(
+    db: &Mutex<Connection>, lib_id: &str, root: &Path, models: Vec<GroupedModel>,
+    existing: &HashMap<String, i64>, cancel: &AtomicBool, mut progress: impl FnMut(u32),
+) -> Phase3Result {
+    let mut seen = HashSet::new();
+    let counters = Cell::new((0u32, 0u32));
+    let mut batch = Vec::new();
+    let mut changed = 0u32;
+    let mut last_reload = 0u32;
+    for gm in models {
+        if cancel.load(Ordering::SeqCst) {
+            return Phase3Result { seen, changed, written: counters.get().0, cancelled: true };
+        }
+        let id = format!("m{:x}", fnv1a(&gm.dir.to_string_lossy()));
+        seen.insert(id.clone());
+        if existing.get(&id) == Some(&gm.fingerprint) {
+            continue;
+        }
+        changed += 1;
+        batch.push(compute_record(root, &gm.dir, gm.fingerprint, gm.files));
+        if batch.len() >= SCAN_BATCH {
+            if cancel.load(Ordering::SeqCst) {
+                return Phase3Result { seen, changed, written: counters.get().0, cancelled: true };
+            }
+            flush_batch(db, lib_id, &mut batch, &counters);
+            if changed - last_reload >= 80 {
+                last_reload = changed;
+                progress(seen.len() as u32);
+            }
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Phase3Result { seen, changed, written: counters.get().0, cancelled: true };
+    }
+    flush_batch(db, lib_id, &mut batch, &counters);
+    Phase3Result { seen, changed, written: counters.get().0, cancelled: false }
+}
+
+/// Finish cancellation with current library totals and refresh the UI afterwards.
+fn finish_cancelled_scan(app: &tauri::AppHandle, db: &Mutex<Connection>, lib_id: &str, changed: u32) {
+    let counts = db.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, 0));
+    emit_progress(app, lib_id, counts.0, counts.1, true, true, "done", changed);
+    let _ = app.emit("dataset-changed", ());
+}
+
+fn rebuild_written_fts(db: &Mutex<Connection>, written: u32) {
+    if written > 0 {
+        if let Ok(conn) = db.lock() {
+            let _ = rebuild_fts_atomic(&conn);
+        }
+    }
+}
+
 /// Background-safe INCREMENTAL scan. Two-phase: walk the whole tree with NO DB lock
 /// held (parallel worker threads), then group directories into models (a model
 /// absorbs nested part/asset subfolders). Models whose subtree fingerprint matches
@@ -1075,13 +1185,25 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     let root_ok = std::fs::read_dir(root).is_ok();
 
     if let Ok(conn) = db.0.lock() {
-        let _ = conn.execute("UPDATE libraries SET status='scanning' WHERE id=?1", params![lib_id]);
+        if !cancel.load(Ordering::SeqCst) {
+            let _ = conn.execute("UPDATE libraries SET status='scanning' WHERE id=?1", params![lib_id]);
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        finish_cancelled_scan(app, &db.0, lib_id, 0);
+        return;
     }
     emit_progress(app, lib_id, 0, 0, false, false, "scanning", 0);
 
     if !root_ok {
         if let Ok(conn) = db.0.lock() {
-            let _ = conn.execute("UPDATE libraries SET status='error', last='just now' WHERE id=?1", params![lib_id]);
+            if !cancel.load(Ordering::SeqCst) {
+                let _ = conn.execute("UPDATE libraries SET status='error', last='just now' WHERE id=?1", params![lib_id]);
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            finish_cancelled_scan(app, &db.0, lib_id, 0);
+            return;
         }
         eprintln!("[scan] {lib_id}: cannot read {} (permission?)", root.display());
         let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, 0));
@@ -1139,9 +1261,7 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     let _ = walker.join();
 
     if cancel.load(Ordering::SeqCst) {
-        let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, file_total));
-        emit_progress(app, lib_id, counts.0, counts.1, true, true, "done", 0);
-        let _ = app.emit("dataset-changed", ());
+        finish_cancelled_scan(app, &db.0, lib_id, 0);
         return;
     }
 
@@ -1149,38 +1269,33 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     let models = group_models(root, &dirs);
 
     // ── Phase 3: incremental upsert (skip models whose subtree is unchanged) ──
-    let mut seen: HashSet<String> = HashSet::new();
-    let counters = Cell::new((0u32, 0u32)); // (changed written, changed files)
-    let mut batch: Vec<ModelRecord> = Vec::new();
-    let mut changed = 0u32;
-    let mut last_reload = 0u32;
-    for gm in models {
-        let id = format!("m{:x}", fnv1a(&gm.dir.to_string_lossy()));
-        seen.insert(id.clone());
-        if !force && existing.get(&id) == Some(&gm.fingerprint) {
-            continue; // unchanged → keep existing row + thumbnail
-        }
-        changed += 1;
-        batch.push(compute_record(root, &gm.dir, gm.fingerprint, gm.files));
-        if batch.len() >= SCAN_BATCH {
-            flush_batch(&db.0, lib_id, &mut batch, &counters);
-            if changed - last_reload >= 80 {
-                last_reload = changed;
-                emit_progress(app, lib_id, seen.len() as u32, file_total, false, false, "scanning", 0);
-                let _ = app.emit("dataset-changed", ());
-            }
-        }
+    let phase = index_grouped_models(&db.0, lib_id, root, models, &existing, &cancel, |seen| {
+        emit_progress(app, lib_id, seen, file_total, false, false, "scanning", 0);
+        let _ = app.emit("dataset-changed", ());
+    });
+    // Do not prune against a partial list, even if cancellation arrived just
+    // after the final batch. Completed batches remain available and searchable.
+    if phase.cancelled || cancel.load(Ordering::SeqCst) {
+        rebuild_written_fts(&db.0, phase.written);
+        finish_cancelled_scan(app, &db.0, lib_id, phase.written);
+        return;
     }
-    flush_batch(&db.0, lib_id, &mut batch, &counters);
+    let seen = phase.seen;
+    let changed = phase.changed;
 
     // Reconcile deletions: any DB model for this library not seen on disk is gone.
-    let mut removed = 0u32;
-    if let Ok(conn) = db.0.lock() {
-        match reconcile_removed(&conn, lib_id, &seen) {
-            Ok(n) => removed = n,
-            Err(e) => eprintln!("[scan] {lib_id}: couldn't remove vanished models: {e}"),
+    let removed = match reconcile_scan(&db.0, lib_id, &seen, &cancel) {
+        Ok(Some(n)) => n,
+        Ok(None) => {
+            rebuild_written_fts(&db.0, phase.written);
+            finish_cancelled_scan(app, &db.0, lib_id, phase.written);
+            return;
         }
-    }
+        Err(e) => {
+            eprintln!("[scan] {lib_id}: couldn't remove vanished models: {e}");
+            0
+        }
+    };
 
     // Rebuild the Quick Find FTS index from the freshly-updated base tables.
     if let Ok(conn) = db.0.lock() {
@@ -1191,17 +1306,9 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     let watch_on = db.0.lock().ok()
         .and_then(|c| c.query_row("SELECT watch FROM libraries WHERE id=?1", params![lib_id], |r| r.get::<_, i64>(0)).ok())
         .unwrap_or(0) != 0;
-    if let Ok(conn) = db.0.lock() {
-        let _ = conn.execute(
-            "UPDATE libraries SET status=?2, last='just now' WHERE id=?1",
-            params![lib_id, if watch_on { "watching" } else { "idle" }],
-        );
-        // Mark this library as scanned with the current grouping version (so the
-        // one-time forced rebuild only happens once after an upgrade).
-        let _ = conn.execute(
-            "INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
-            params![ver_key, SCAN_VERSION.to_string()],
-        );
+    if !finish_scan_index(&db.0, lib_id, watch_on, &cancel) {
+        finish_cancelled_scan(app, &db.0, lib_id, phase.written);
+        return;
     }
     eprintln!("[scan] {lib_id}: {total} models ({changed} new/changed, {removed} removed)");
     let _ = app.emit("dataset-changed", ());
@@ -1213,9 +1320,17 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     let thumbs_on = db.0.lock().ok()
         .and_then(|c| c.query_row("SELECT thumbs FROM libraries WHERE id=?1", params![lib_id], |r| r.get::<_, i64>(0)).ok())
         .unwrap_or(1) != 0;
+    if cancel.load(Ordering::SeqCst) {
+        finish_cancelled_scan(app, &db.0, lib_id, changed);
+        return;
+    }
     if thumbs_on {
         emit_progress(app, lib_id, total, 0, false, false, "previews", 0);
         build_library_thumbs(app, lib_id, root, &cancel);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        finish_cancelled_scan(app, &db.0, lib_id, changed);
+        return;
     }
     // Final tick → clears the indicator + fires the completion toast.
     let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((total, file_total));
@@ -2412,7 +2527,7 @@ pub fn rescan_library(app: tauri::AppHandle, db: State<Db>, id: String, force: O
 /// Stop an in-flight scan for a library without removing it (the Stop button).
 #[tauri::command]
 pub fn cancel_scan(app: tauri::AppHandle, db: State<Db>, id: String) -> Result<(), String> {
-    if !app.state::<ScanFlags>().cancel(&id) {
+    if !app.state::<ScanFlags>().cancel(&id, Some(Instant::now())) {
         if let Ok(conn) = db.0.lock() {
             let _ = conn.execute("UPDATE libraries SET status='idle', last='just now' WHERE id=?1", params![id]);
         }
@@ -2423,7 +2538,9 @@ pub fn cancel_scan(app: tauri::AppHandle, db: State<Db>, id: String) -> Result<(
 #[tauri::command]
 pub fn eject_library(app: tauri::AppHandle, db: State<Db>, id: String) -> Result<Vec<Library>, String> {
     // Cancel any in-flight scan and stop watching before removing.
-    app.state::<ScanFlags>().cancel(&id);
+    let flags = app.state::<ScanFlags>();
+    flags.cancel(&id, None);
+    flags.1.lock().unwrap().remove(&id);
     crate::watch::stop(&app, &id);
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM libraries WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
@@ -3939,6 +4056,169 @@ mod tests {
         conn.last_insert_rowid()
     }
 
+    fn scan_groups(root: &Path, count: usize) -> Vec<GroupedModel> {
+        (0..count).map(|n| {
+            let dir = root.join(format!("widget-{n:03}"));
+            GroupedModel {
+                files: vec![ScannedFile { name: "piece.stl".into(), ext: "stl".into(), size: 12, path: dir.join("piece.stl").to_string_lossy().into_owned() }],
+                dir, fingerprint: 123,
+            }
+        }).collect()
+    }
+
+    fn scan_id(root: &Path, n: usize) -> String {
+        format!("m{:x}", fnv1a(&root.join(format!("widget-{n:03}")).to_string_lossy()))
+    }
+
+    fn model_exists(db: &Mutex<Connection>, id: &str) -> bool {
+        db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM models WHERE id=?1)", params![id], |r| r.get(0)).unwrap()
+    }
+
+    fn has_pending(db: &Mutex<Connection>) -> bool {
+        db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)", params![pending_key("lib")], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn flush_batch_sets_pending_marker() {
+        let (root, conn, _) = search_fixture("flush_batch_pending");
+        let db = Mutex::new(conn);
+        let gm = scan_groups(&root.0, 1).pop().unwrap();
+        let mut batch = vec![compute_record(&root.0, &gm.dir, gm.fingerprint, gm.files)];
+        let counters = Cell::new((0, 0));
+        flush_batch(&db, "lib", &mut batch, &counters);
+        assert_eq!(counters.get().0, 1);
+        assert!(model_exists(&db, &scan_id(&root.0, 0)));
+        assert!(has_pending(&db));
+    }
+
+    #[test]
+    fn phase3_already_cancelled_writes_nothing() {
+        let (root, conn, _) = search_fixture("phase3_already_cancelled");
+        add_model(&conn, &root, "old", "Old", "", "old");
+        let db = Mutex::new(conn);
+        let cancel = AtomicBool::new(true);
+        let result = index_grouped_models(&db, "lib", &root.0, scan_groups(&root.0, 2), &HashMap::new(), &cancel, |_| panic!("unexpected progress"));
+        assert!(result.cancelled);
+        assert_eq!(result.changed, 0);
+        assert_eq!(result.written, 0);
+        assert!(!has_pending(&db));
+        assert!(!model_exists(&db, &scan_id(&root.0, 0)));
+        assert!(model_exists(&db, "old"));
+    }
+
+    #[test]
+    fn phase3_cancel_after_batches_keeps_only_written_rows() {
+        let (root, conn, _) = search_fixture("phase3_cancel_after_batches");
+        add_model(&conn, &root, "old", "Old", "", "old");
+        let db = Mutex::new(conn);
+        let cancel = AtomicBool::new(false);
+        let result = index_grouped_models(&db, "lib", &root.0, scan_groups(&root.0, 120), &HashMap::new(), &cancel, |_| cancel.store(true, Ordering::SeqCst));
+        assert!(result.cancelled);
+        assert_eq!(result.changed, 80);
+        assert_eq!(result.written, 80);
+        assert!(has_pending(&db));
+        assert!(model_exists(&db, &scan_id(&root.0, 79)));
+        assert!(!model_exists(&db, &scan_id(&root.0, 80)));
+        assert!(model_exists(&db, "old"));
+    }
+
+    #[test]
+    fn cancelled_reconcile_keeps_unseen_rows() {
+        let (root, conn, _) = search_fixture("cancelled_reconcile");
+        add_model(&conn, &root, "old", "Old", "", "old");
+        let db = Mutex::new(conn);
+        let cancel = AtomicBool::new(true);
+        assert_eq!(reconcile_scan(&db, "lib", &HashSet::new(), &cancel).unwrap(), None);
+        assert!(model_exists(&db, "old"));
+        cancel.store(false, Ordering::SeqCst);
+        assert_eq!(reconcile_scan(&db, "lib", &HashSet::new(), &cancel).unwrap(), Some(1));
+        assert!(!model_exists(&db, "old"));
+    }
+
+    #[test]
+    fn scan_finish_writes_status_and_version_only_when_not_cancelled() {
+        let (_root, conn, _) = search_fixture("scan_finish_cancel");
+        conn.execute("UPDATE libraries SET status='scanning' WHERE id='lib'", []).unwrap();
+        conn.execute("INSERT INTO settings (key,value) VALUES ('scan_version:lib','-1')", []).unwrap();
+        let db = Mutex::new(conn);
+        let cancel = AtomicBool::new(true);
+        assert!(!finish_scan_index(&db, "lib", true, &cancel));
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(conn.query_row("SELECT status FROM libraries WHERE id='lib'", [], |r| r.get::<_, String>(0)).unwrap(), "scanning");
+            assert_eq!(conn.query_row("SELECT value FROM settings WHERE key='scan_version:lib'", [], |r| r.get::<_, String>(0)).unwrap(), "-1");
+        }
+        cancel.store(false, Ordering::SeqCst);
+        assert!(finish_scan_index(&db, "lib", true, &cancel));
+        let conn = db.lock().unwrap();
+        assert_eq!(conn.query_row("SELECT status FROM libraries WHERE id='lib'", [], |r| r.get::<_, String>(0)).unwrap(), "watching");
+        assert_eq!(conn.query_row("SELECT value FROM settings WHERE key='scan_version:lib'", [], |r| r.get::<_, String>(0)).unwrap(), SCAN_VERSION.to_string());
+    }
+
+    #[test]
+    fn scan_finish_keeps_status_when_version_write_fails() {
+        let (_root, conn, _) = search_fixture("scan_finish_atomic");
+        conn.execute("UPDATE libraries SET status='scanning' WHERE id='lib'", []).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_scan_version BEFORE INSERT ON settings WHEN NEW.key='scan_version:lib' BEGIN SELECT RAISE(ABORT,'no'); END;").unwrap();
+        let db = Mutex::new(conn);
+        assert!(finish_scan_index(&db, "lib", true, &AtomicBool::new(false)));
+        let conn = db.lock().unwrap();
+        assert_eq!(conn.query_row("SELECT status FROM libraries WHERE id='lib'", [], |r| r.get::<_, String>(0)).unwrap(), "watching");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM settings WHERE key='scan_version:lib'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn scan_finish_keeps_version_when_status_write_fails() {
+        let (_root, conn, _) = search_fixture("scan_finish_status_error");
+        conn.execute_batch("CREATE TRIGGER reject_status BEFORE UPDATE OF status ON libraries BEGIN SELECT RAISE(ABORT,'no'); END;").unwrap();
+        let db = Mutex::new(conn);
+        assert!(finish_scan_index(&db, "lib", true, &AtomicBool::new(false)));
+        let conn = db.lock().unwrap();
+        assert_eq!(conn.query_row("SELECT status FROM libraries WHERE id='lib'", [], |r| r.get::<_, String>(0)).unwrap(), "idle");
+        assert_eq!(conn.query_row("SELECT value FROM settings WHERE key='scan_version:lib'", [], |r| r.get::<_, String>(0)).unwrap(), SCAN_VERSION.to_string());
+    }
+
+    #[test]
+    fn scan_finish_poisoned_lock_is_not_cancellation() {
+        let (_root, conn, _) = search_fixture("scan_finish_poison");
+        let db = Mutex::new(conn);
+        std::thread::scope(|s| { let _ = s.spawn(|| { let _guard = db.lock().unwrap(); panic!("poison"); }).join(); });
+        assert!(finish_scan_index(&db, "lib", true, &AtomicBool::new(false)));
+    }
+
+    #[test]
+    fn flush_batch_rolls_back_if_pending_marker_fails() {
+        let (root, conn, _) = search_fixture("flush_marker_atomic");
+        conn.execute_batch("CREATE TRIGGER reject_pending BEFORE INSERT ON settings WHEN NEW.key='thumbs_pending:lib' BEGIN SELECT RAISE(ABORT,'no'); END;").unwrap();
+        let db = Mutex::new(conn);
+        let gm = scan_groups(&root.0, 1).pop().unwrap();
+        let mut batch = vec![compute_record(&root.0, &gm.dir, gm.fingerprint, gm.files)];
+        let counters = Cell::new((0, 0));
+        flush_batch(&db, "lib", &mut batch, &counters);
+        assert_eq!(counters.get().0, 0);
+        assert!(!model_exists(&db, &scan_id(&root.0, 0)));
+        assert!(!has_pending(&db));
+    }
+
+    #[test]
+    fn phase3_complete_skips_matching_fingerprint_and_counts_changes() {
+        let (root, conn, _) = search_fixture("phase3_complete");
+        let unchanged = scan_id(&root.0, 0);
+        let changed = scan_id(&root.0, 1);
+        add_model(&conn, &root, &unchanged, "Keep This Name", "", "widget-000");
+        add_model(&conn, &root, &changed, "Replace This Name", "", "widget-001");
+        let db = Mutex::new(conn);
+        let existing = HashMap::from([(unchanged.clone(), 123), (changed.clone(), 12)]);
+        let result = index_grouped_models(&db, "lib", &root.0, scan_groups(&root.0, 3), &existing, &AtomicBool::new(false), |_| {});
+        assert!(!result.cancelled);
+        assert_eq!(result.changed, 2);
+        assert_eq!(result.written, 2);
+        assert_eq!(result.seen.len(), 3);
+        let conn = db.lock().unwrap();
+        let names: Vec<String> = conn.prepare("SELECT name FROM models ORDER BY folder").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(names, ["Keep This Name", "Widget 001", "Widget 002"]);
+    }
+
     #[test]
     fn search_model_ids_finds_by_file_name_only() {
         let (dir, mut conn, index) = search_fixture("search_model_ids_finds_by_file_name_only");
@@ -4340,20 +4620,93 @@ mod tests {
     }
 
     #[test]
+    fn watcher_events_are_ordered_against_stop() {
+        let flags = ScanFlags::default();
+        let base = Instant::now();
+        let event = base + std::time::Duration::from_secs(1);
+        let stop = base + std::time::Duration::from_secs(2);
+        let after = base + std::time::Duration::from_secs(3);
+        let WatchDecision::Claimed(first) = flags.watcher_decision("lib", event, true) else { panic!("no-stop event not claimed") };
+        assert!(!flags.cancel("lib", Some(stop)));
+        assert!(matches!(flags.watcher_decision("lib", after, true), WatchDecision::Retry));
+        flags.release("lib", &first);
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Drop));
+        assert!(matches!(flags.watcher_decision("lib", stop, true), WatchDecision::Drop));
+        assert!(matches!(flags.watcher_decision("lib", after, true), WatchDecision::Claimed(_)));
+        assert!(matches!(flags.watcher_decision("missing", after, false), WatchDecision::Drop));
+    }
+
+    #[test]
+    fn stopping_repair_and_replacing_scan_do_not_record_stop() {
+        let flags = ScanFlags::default();
+        let base = Instant::now();
+        let event = base + std::time::Duration::from_secs(1);
+        let stop = base + std::time::Duration::from_secs(2);
+        let repair = flags.try_claim("lib").unwrap();
+        assert!(flags.cancel("lib", Some(stop)));
+        flags.release("lib", &repair);
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Claimed(_)));
+        let replacement = flags.fresh("other");
+        let newer = flags.fresh("other");
+        assert!(replacement.load(Ordering::SeqCst));
+        flags.release("other", &newer);
+        assert!(matches!(flags.watcher_decision("other", event, true), WatchDecision::Claimed(_)));
+    }
+
+    #[test]
+    fn busy_watcher_keeps_latest_event_until_later_stop_discards_it() {
+        let flags = ScanFlags::default();
+        let base = Instant::now();
+        let scan = flags.fresh("lib");
+        let mut dirty = HashMap::new();
+        crate::watch::remember_event(&mut dirty, "lib".into(), base + std::time::Duration::from_secs(1));
+        assert!(matches!(flags.watcher_decision("lib", dirty["lib"], true), WatchDecision::Retry));
+        crate::watch::remember_event(&mut dirty, "lib".into(), base + std::time::Duration::from_secs(3));
+        crate::watch::remember_event(&mut dirty, "lib".into(), base + std::time::Duration::from_secs(2));
+        assert_eq!(dirty["lib"], base + std::time::Duration::from_secs(3));
+        assert!(!flags.cancel("lib", Some(base + std::time::Duration::from_secs(4))));
+        assert!(matches!(flags.watcher_decision("lib", dirty["lib"], true), WatchDecision::Drop));
+        flags.release("lib", &scan);
+    }
+
+    #[test]
+    fn watcher_claim_is_exclusive_cancellable_and_replaceable() {
+        let flags = ScanFlags::default();
+        let event = Instant::now();
+        let manual = flags.fresh("lib");
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Retry));
+        assert!(!manual.load(Ordering::SeqCst));
+        flags.release("lib", &manual);
+        let WatchDecision::Claimed(watcher) = flags.watcher_decision("lib", event, true) else { panic!("not claimed") };
+        assert!(!flags.cancel("lib", None));
+        assert!(watcher.load(Ordering::SeqCst));
+        flags.release("lib", &watcher);
+        let WatchDecision::Claimed(watcher) = flags.watcher_decision("lib", event, true) else { panic!("not claimed") };
+        let newer = flags.fresh("lib");
+        assert!(watcher.load(Ordering::SeqCst));
+        flags.release("lib", &watcher);
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Retry));
+        assert!(!flags.cancel("lib", None));
+        assert!(newer.load(Ordering::SeqCst));
+        flags.release("lib", &newer);
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Claimed(_)));
+    }
+
+    #[test]
     fn cancel_reports_only_the_current_repair_flag() {
         let flags = ScanFlags::default();
-        assert!(!flags.cancel("lib"));
+        assert!(!flags.cancel("lib", None));
         let repair = flags.try_claim("lib").unwrap();
-        assert!(flags.cancel("lib"));
+        assert!(flags.cancel("lib", None));
         assert!(repair.load(Ordering::SeqCst));
         flags.release("lib", &repair);
         let scan = flags.fresh("lib");
-        assert!(!flags.cancel("lib"));
+        assert!(!flags.cancel("lib", None));
         flags.release("lib", &scan);
         let repair = flags.try_claim("lib").unwrap();
         let scan = flags.fresh("lib");
         assert!(repair.load(Ordering::SeqCst));
-        assert!(!flags.cancel("lib"));
+        assert!(!flags.cancel("lib", None));
         flags.release("lib", &scan);
     }
 
@@ -4379,7 +4732,7 @@ mod tests {
         assert!(flags.try_claim("lib").is_none());
         flags.release("lib", &second);
         let third = flags.try_claim("lib").unwrap();
-        flags.cancel("lib");
+        flags.cancel("lib", None);
         assert!(third.load(Ordering::SeqCst));
     }
 
