@@ -257,21 +257,6 @@
     });
   }
 
-  // Generic "copy to clipboard" buttons (e.g. the macOS command). The text to
-  // copy is in the button's data-copy attribute; the icon briefly swaps to a check.
-  function setupCopyButtons() {
-    document.querySelectorAll("[data-copy]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var text = btn.getAttribute("data-copy");
-        if (navigator.clipboard) navigator.clipboard.writeText(text).catch(function () {});
-        var orig = btn.innerHTML;
-        btn.innerHTML = svgIcon("check");
-        btn.classList.add("copied");
-        setTimeout(function () { btn.innerHTML = orig; btn.classList.remove("copied"); }, 1500);
-      });
-    });
-  }
-
   /* ---------- init ---------- */
   document.addEventListener("DOMContentLoaded", function () {
     reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -285,7 +270,6 @@
     setupReveal();
     setupCounters();
     setupCopy();
-    setupCopyButtons();
     setupDownload();
     setupSpin();
     clock();
