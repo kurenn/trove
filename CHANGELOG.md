@@ -3,6 +3,10 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
+## [Unreleased]
+### Fixed
+- **Stop really stops a scan.** Before, Trove went on saving the rest if you pressed Stop after it had read the folders. Now it stops there and keeps what it had already saved. Stop also works for the scans Trove starts by itself when a watched folder changes.
+
 ## [2.4.0]
 ### Added
 - **Open a model in your slicer.** Choose Bambu Studio or OrcaSlicer in Settings → Libraries; Trove hands over the project or mesh and the slicer takes it from there.
