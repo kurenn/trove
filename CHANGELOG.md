@@ -3,7 +3,7 @@
 All notable changes to Trove. This project uses [semantic versioning](https://semver.org).
 The section for each version becomes that version's GitHub release notes.
 
-## [Unreleased]
+## [2.4.0]
 ### Added
 - **Open a model in your slicer.** Choose Bambu Studio or OrcaSlicer in Settings → Libraries; Trove hands over the project or mesh and the slicer takes it from there.
 - **Edit in your CAD program.** Pick the program once in Settings → Libraries; the model page gets an Edit button. When the model has no file the program can open, the button is disabled and explains why.
