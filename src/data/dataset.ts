@@ -63,6 +63,45 @@ export const printStatusOf = (m: Model): PrintStatus => m.printStatus ?? "";
 export const printStatusLabel = (s: PrintStatus) =>
   s === "queued" || s === "printed" ? PRINT_STATUS_LABELS[s] : "";
 
+export const SLICERS: { id: string; label: string; programRole?: string }[] = [
+  { id: "bambu", label: "Bambu Studio" },
+  { id: "orca", label: "OrcaSlicer" },
+  { id: "custom", label: "Other program…", programRole: "slicer" },
+];
+export const slicerId = (v: string) => SLICERS.some((s) => s.id === v) ? v : "bambu";
+export const isGcodeProject = (name: string) => /\.gcode\.3mf$/i.test(name);
+
+const isHandoffProject = (f: ModelFile) => f.type.toLowerCase() === "3mf" && !isGcodeProject(f.name);
+const available = (f: ModelFile, requirePath: boolean) => !requirePath || !!f.path;
+
+function preferredFile(files: ModelFile[], types: string[], requirePath: boolean): ModelFile | null {
+  for (const type of types) {
+    const found = files.find((f) => {
+      if (!available(f, requirePath)) return false;
+      if (type === "3mf") return isHandoffProject(f);
+      const fileType = f.type.toLowerCase();
+      if (type === "step" && fileType === "stp") return true;
+      return fileType === type;
+    });
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Prefer the model's first project by name over any selected-part mesh. */
+export function slicerFile(m: Model, partFiles: ModelFile[], requirePath: boolean): ModelFile | null {
+  const projects = m.files.filter((f) => available(f, requirePath) && isHandoffProject(f));
+  projects.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const types = ["stl", "step", "obj"];
+  return projects[0] ?? preferredFile(partFiles, types, requirePath) ?? preferredFile(m.files, types, requirePath);
+}
+
+/** CAD prefers the selected part, then the model, with STEP ahead of projects. */
+export function cadFile(m: Model, partFiles: ModelFile[], requirePath: boolean): ModelFile | null {
+  const types = ["step", "3mf", "stl", "obj"];
+  return preferredFile(partFiles, types, requirePath) ?? preferredFile(m.files, types, requirePath);
+}
+
 /** The project belonging to the selected part, or the first one in the model. */
 export function plateProject(m: Model, selectedFiles: ModelFile[] = []): ModelFile | undefined {
   const isProject = (f: ModelFile) => f.type.toLowerCase() === "3mf";

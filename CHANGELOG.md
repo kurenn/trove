@@ -4,7 +4,13 @@ All notable changes to Trove. This project uses [semantic versioning](https://se
 The section for each version becomes that version's GitHub release notes.
 
 ## [Unreleased]
+### Added
+- **Open a model in your slicer.** Choose Bambu Studio or OrcaSlicer in Settings → Libraries; Trove hands over the project or mesh and the slicer takes it from there.
+- **Edit in your CAD program.** Pick the program once in Settings → Libraries; the model page gets an Edit button. When the model has no file the program can open, the button is disabled and explains why.
+- **Any other slicer.** Choose "Other program…" in Settings → Libraries and pick the program; Trove hands the file to it the same way.
+
 ### Fixed
+- **A model page no longer gets stuck loading.** If the library refreshed while a model was open, "Open folder" and "Copy path" stayed disabled until you left the page.
 - **No more "0 files" when you rescan.** The Libraries page dropped to 0 while a rescan ran, and could stay wrong when it found nothing new, was cancelled, or couldn't reach the folder. It now keeps the library's totals until the scan has new ones.
 
 ## [2.3.2]

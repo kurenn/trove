@@ -123,6 +123,82 @@ open on Windows remain open.
 `index.rs::search_model_ids`, `index.rs::quick_search`,
 `index.rs::reconcile_removed`, `index.rs::rebuild_fts_atomic`, `index.rs::do_scan`.
 
+## 2026-12-16 — Programs are launched from a fixed table or a user-picked path, one operand, no shell, off the main thread
+
+**Decision:** The slicer choice is Bambu Studio or OrcaSlicer; CAD uses a program
+chosen in a Rust-side native picker. A document must pass, in order, exact index
+membership, an OS-fully-qualified path check and regular-file metadata. Only
+`NotFound` gets missing-file copy; other metadata errors and non-regular files get
+a separate could-not-read message. The
+picker validates the chosen fully qualified path (a `.app` directory on macOS, an
+executable regular file on Linux, an `.exe` regular file on Windows), stores it as
+chosen, and revalidates it outside the DB lock on every status read and launch.
+Cancel stores nothing; clear stores an empty value read as no choice. Generic
+setters refuse the reserved keys `slicer_app`, `cad_program`, `slicer_program`.
+The decision assumes no pre-existing rows for these keys; that is a ruling's
+premise, not a production database survey. No schema migration is added.
+
+Preset probing uses filesystem metadata, not a process, and launches the resolved
+candidate path. A found candidate wins even if another location's metadata check
+failed; `Unavailable` applies only if none is found and at least one error was not
+`NotFound`. Only fully qualified search roots are searched; Windows uses
+`ProgramFiles`, `ProgramW6432` and `ProgramFiles(x86)`. Linux Flatpak discovery
+checks the directory marker `<root>/app/<id>/current` beneath `/var/lib/flatpak`
+and `<HOME>/.local/share/flatpak`; it does not consult `XDG_DATA_HOME`.
+
+On macOS, Rust calls `OpenerExt::open_path(doc, Some(resolved_app_path))` in a
+blocking worker. The pinned call graph is `tauri-plugin-opener` 2.5.4
+`src/lib.rs:116-125,170-178` → `src/open.rs:9-15` → `open` 5.3.5
+`src/lib.rs:293-298,319-329,339-344` and `src/macos.rs:9-13`: `/usr/bin/open`
+receives `<doc> -a <resolved .app path>`, waits with null stdio, and maps a
+nonzero status to an error; Trove reports a generic failure. The Rust API is not
+subject to the JS wrapper's permission check (`src/commands.rs:43-69`); no
+capability is widened. On Linux and Windows a dedicated thread directly spawns
+the resolved program, reports the result, then waits once, with null stdio and
+detach flags. Native argv is `[program, doc]`; Flatpak argv is `[flatpak, run,
+--file-forwarding, id, @@, doc, @@]`, with the document one literal argument.
+Commands use `async` plus `spawn_blocking`, and release the DB mutex before
+metadata, probing, the picker or launch. The slicer button stays visible but
+disabled with a reason when unavailable, and the target filename is shown.
+Trove does not write the library during handoff; the receiving application may
+write the file if the user saves it.
+
+**Because:** A synchronous Tauri command can block the UI, and holding the global
+DB mutex across slow OS work can block unrelated operations. A launch is a trust
+boundary: an indexed document and validated program, passed without parsing a
+command line, constrain what the webview can cause Trove to start. A successful
+macOS `open` exit means handoff; Linux/Windows spawn success means only started,
+not imported. Neither proves the target application loaded the document.
+
+**Rejected:** A webview-supplied program path, shell execution or whitespace
+splitting — these weaken the boundary or mishandle spaces. A SolidCraft default
+would choose an application without the user. Hiding an unavailable slicer button
+would hide the reason. Passing a bundle name instead of the resolved path could
+launch a different installation. The opener on Linux cannot express the Flatpak
+arguments (`open` 5.3.5 `src/unix.rs:34-38`); on Windows it passes raw
+`lpParameters` through `ShellExecuteExW` (`src/windows.rs:111-124`); the plugin
+enables `shellexecute-on-windows` (`tauri-plugin-opener` 2.5.4 `Cargo.toml:61`).
+That differs from the direct `Command` argument path.
+
+**Unsure about:** The native macOS picker selecting `.app` bundles remains a
+live check; CAD acceptance is provisional until it passes. Linux Flatpak markers,
+portal forwarding, and Linux/Windows direct spawn and reaping are live-unverified;
+Windows quoting and the Windows `creation_flags` branch need native verification
+(the latter is not compiled on Linux). `XDG_DATA_HOME` relocation is not detected.
+There is a residual program-swap race between validation and spawn; no binary
+identity is guaranteed. A reaper thread lives as long as its child. CI does not
+exercise real `Command::spawn`, the real reaper thread, `OpenerExt::open_path`,
+or `blocking_pick_file`; null stdio application is source-review-only. UI component
+wiring and native platform behavior also require rendered/live checks.
+**Affects:** `src-tauri/src/launch.rs`, `src-tauri/src/index.rs`,
+`src/screens/Detail.tsx`, `src/screens/Settings.tsx`, `src/data/dataset.ts`.
+
+**Custom program:** Another slicer is chosen with the native picker, never typed.
+It uses the same validation, storage, status and launch-time revalidation, and
+launch path as the CAD program: the picked path is stored as chosen, and the
+indexed document is passed as one operand. There is no command line; a free-text
+command and whitespace splitting were rejected.
+
 ## 2026-12-12 — Keep print status separately and read project plates on demand
 
 **Decision:** Store per-model print status separately by model ID, preserving it

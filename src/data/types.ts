@@ -103,6 +103,21 @@ export interface Model {
   printStatus?: PrintStatus;
 }
 
+export interface SlicerStatus {
+  app: string;
+  name: string;
+  found: boolean;
+  reason: string | null;
+}
+
+export interface ProgramChoice {
+  role: string;
+  name: string;
+  path: string;
+  found: boolean;
+  reason: string | null;
+}
+
 /** One build plate of a slicer project (.3mf). */
 export interface Plate {
   /** 1-based plate number, as the slicer shows it. */
