@@ -4650,7 +4650,7 @@ mod tests {
         let newer = flags.fresh("other");
         assert!(replacement.load(Ordering::SeqCst));
         flags.release("other", &newer);
-        assert!(matches!(flags.watcher_decision("other", event, true), WatchDecision::Claimed(_)));
+        assert!(matches!(flags.watcher_decision("other", base, true), WatchDecision::Claimed(_)));
     }
 
     #[test]
