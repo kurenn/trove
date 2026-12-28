@@ -9,6 +9,9 @@ The section for each version becomes that version's GitHub release notes.
 - **Edit in your CAD program.** Pick the program once in Settings → Libraries; the model page gets an Edit button. When the model has no file the program can open, the button is disabled and explains why.
 - **Any other slicer.** Choose "Other program…" in Settings → Libraries and pick the program; Trove hands the file to it the same way.
 
+### Fixed
+- **A model page no longer gets stuck loading.** If the library refreshed while a model was open, "Open folder" and "Copy path" stayed disabled until you left the page.
+
 ## [2.3.2]
 ### Changed
 - **Trove opens normally on a Mac.** macOS builds are now signed and notarized by Apple, so a fresh download no longer says "Trove is damaged" and needs no Terminal command. macOS may ask once more for access to your folders or network drive after this update.

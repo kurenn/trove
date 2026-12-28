@@ -49,7 +49,9 @@ export function DetailScreen({ model }: { model: Model }) {
   // parts, folder, desc) and fetch it on open. Until it lands the poster + identity
   // render instantly from the slim model; the heavy panels fill in when ready.
   const full = useApp((s) => s.details[model.id]);
-  useEffect(() => { if (isTauri) useApp.getState().hydrateModel(model.id); }, [model.id]);
+  // A refresh drops the cached record while the page is open, so fetch it again then too.
+  const hydrated = !!full;
+  useEffect(() => { if (isTauri && !hydrated) useApp.getState().hydrateModel(model.id); }, [model.id, hydrated]);
   const m = full ?? model;
   const status = printStatusOf(liveRow ?? m);
   const hydrating = isTauri && !full;
