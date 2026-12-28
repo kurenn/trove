@@ -403,6 +403,25 @@ describe("preview scan progress", () => {
     expect(useApp.getState().libraries[0]).toMatchObject({ models: 18, files: 43 });
     expect(useApp.getState().scan).toBeNull();
   });
+
+  it("never lowers the row's totals while a scan runs; the done event sets them", () => {
+    const row = (models: number, files: number) => useApp.setState({
+      libraries: [{ id: "lib", name: "Library", type: "local", path: "/lib", models, files, status: "idle", last: "" }],
+    });
+    const tick = (models: number, files: number, done = false) => useApp.getState().applyScanProgress({
+      libId: "lib", models, files, done, cancelled: false, phase: done ? "done" : "scanning", changed: 0,
+    });
+    row(17, 42);
+    tick(0, 0);
+    expect(useApp.getState().libraries[0]).toMatchObject({ models: 17, files: 42 });
+    tick(0, 30);
+    expect(useApp.getState().libraries[0]).toMatchObject({ models: 17, files: 42 });
+    tick(16, 40, true); // files were deleted on disk
+    expect(useApp.getState().libraries[0]).toMatchObject({ models: 16, files: 40 });
+    row(0, 0); // a first scan still counts up
+    tick(0, 64);
+    expect(useApp.getState().libraries[0]).toMatchObject({ models: 0, files: 64 });
+  });
 });
 
 describe("thumbnail refresh", () => {

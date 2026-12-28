@@ -1053,6 +1053,14 @@ fn rebuild_fts_atomic(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Read the indexed model and file totals for one library.
+fn library_totals(conn: &Connection, lib_id: &str) -> rusqlite::Result<(u32, u32)> {
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(file_count),0) FROM models WHERE library_id=?1",
+        params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
 /// Background-safe INCREMENTAL scan. Two-phase: walk the whole tree with NO DB lock
 /// held (parallel worker threads), then group directories into models (a model
 /// absorbs nested part/asset subfolders). Models whose subtree fingerprint matches
@@ -1076,7 +1084,8 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
             let _ = conn.execute("UPDATE libraries SET status='error', last='just now' WHERE id=?1", params![lib_id]);
         }
         eprintln!("[scan] {lib_id}: cannot read {} (permission?)", root.display());
-        emit_progress(app, lib_id, 0, 0, true, false, "done", 0);
+        let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, 0));
+        emit_progress(app, lib_id, counts.0, counts.1, true, false, "done", 0);
         let _ = app.emit("dataset-changed", ());
         return;
     }
@@ -1130,7 +1139,8 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     let _ = walker.join();
 
     if cancel.load(Ordering::SeqCst) {
-        emit_progress(app, lib_id, 0, file_total, true, true, "done", 0);
+        let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, file_total));
+        emit_progress(app, lib_id, counts.0, counts.1, true, true, "done", 0);
         let _ = app.emit("dataset-changed", ());
         return;
     }
@@ -1156,7 +1166,7 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
             flush_batch(&db.0, lib_id, &mut batch, &counters);
             if changed - last_reload >= 80 {
                 last_reload = changed;
-                emit_progress(app, lib_id, seen.len() as u32, changed, false, false, "scanning", 0);
+                emit_progress(app, lib_id, seen.len() as u32, file_total, false, false, "scanning", 0);
                 let _ = app.emit("dataset-changed", ());
             }
         }
@@ -1208,7 +1218,8 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
         build_library_thumbs(app, lib_id, root, &cancel);
     }
     // Final tick → clears the indicator + fires the completion toast.
-    emit_progress(app, lib_id, total, counters.get().1, true, false, "done", changed);
+    let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((total, file_total));
+    emit_progress(app, lib_id, counts.0, counts.1, true, false, "done", changed);
 }
 
 fn pending_key(lib_id: &str) -> String { format!("thumbs_pending:{lib_id}") }
@@ -1292,10 +1303,7 @@ pub fn repair_thumbnails_at_startup(app: &tauri::AppHandle) {
         if should_repair_thumbs(pending, cancel.load(Ordering::SeqCst), || thumb_root_reachable(root)) {
             emit_progress(app, &id, total, 0, false, false, "previews", 0);
             build_library_thumbs(app, &id, root, &cancel);
-            let counts = db.0.lock().ok().and_then(|conn| conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM models WHERE library_id=?1), (SELECT COALESCE(SUM(file_count),0) FROM models WHERE library_id=?1)",
-                params![id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
-            ).ok()).unwrap_or((total, file_total));
+            let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, &id).ok()).unwrap_or((total, file_total));
             emit_progress(app, &id, counts.0, counts.1, true, cancel.load(Ordering::SeqCst), "done", 0);
             let _ = app.emit("dataset-changed", ());
         }
@@ -2799,6 +2807,21 @@ pub fn set_setting(db: State<Db>, key: String, value: String) -> Result<(), Stri
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn library_totals_count_only_its_models_and_files() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE libraries (id TEXT PRIMARY KEY);
+             CREATE TABLE models (library_id TEXT NOT NULL, file_count INTEGER NOT NULL);
+             INSERT INTO libraries VALUES ('one'), ('two');
+             INSERT INTO models VALUES ('one', 2), ('one', 3), ('two', 11);",
+        ).unwrap();
+        assert_eq!(library_totals(&conn, "one").unwrap(), (2, 5));
+        assert_eq!(library_totals(&conn, "two").unwrap(), (1, 11));
+        conn.execute("DELETE FROM models WHERE library_id='two'", []).unwrap();
+        assert_eq!(library_totals(&conn, "two").unwrap(), (0, 0));
+    }
 
     fn touch(p: &Path, bytes: usize) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();

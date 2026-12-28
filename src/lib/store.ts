@@ -345,7 +345,12 @@ export const useApp = create<AppState>((set, get) => ({
     set((s) => ({
       libraries: s.libraries.map((l) =>
         l.id === p.libId
-          ? { ...l, status: p.done && !p.cancelled ? l.status : "scanning", models: p.phase === "previews" ? l.models : p.models, files: p.phase === "previews" ? l.files : p.files }
+          ? {
+              ...l, status: p.done && !p.cancelled ? l.status : "scanning",
+              // A running scan starts at 0, so it may only raise the totals; "done" sets them.
+              models: p.phase === "previews" ? l.models : p.done ? p.models : Math.max(l.models, p.models),
+              files: p.phase === "previews" ? l.files : p.done ? p.files : Math.max(l.files, p.files),
+            }
           : l
       ),
       // …and drive the live sidebar indicator (cleared when the scan finishes).
