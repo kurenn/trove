@@ -98,6 +98,62 @@ pub struct Collection {
     pub members: Option<Vec<String>>,
 }
 
+/// A split folder as the window names it. `rel` is its path below the library root, with
+/// `/` between components and `""` for the root; `name` is the folder's own name, or the
+/// library's for the root.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SplitLink {
+    pub lib: String,
+    pub rel: String,
+    pub name: String,
+}
+
+/// What splitting a folder model would list: an estimate from the indexed files.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SplitPreview {
+    pub lib: String,
+    pub models: u32,
+    /// Files of the model that would not be listed.
+    pub hidden: u32,
+}
+
+/// One model listed from a split folder. `rel` is below that folder.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SplitMember {
+    pub id: String,
+    pub rel: String,
+    /// `file` or `folder`.
+    pub kind: &'static str,
+}
+
+/// What `get_split_folder` returns.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SplitFolder {
+    pub lib: String,
+    pub rel: String,
+    pub name: String,
+    /// `active`, `dormant` (a folder above is listed as one model) or `gone`.
+    pub state: &'static str,
+    /// Split folders inside this one.
+    pub inner: u32,
+    pub members: Vec<SplitMember>,
+}
+
+/// What `split_folder` and `regroup_folder` return.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitChange {
+    pub lib: String,
+    pub rel: String,
+    /// `done`, or `forgotten` when only the split was forgotten.
+    pub outcome: &'static str,
+    /// Models listed from the folder in place of the old ones; 0 when forgotten.
+    pub models: u32,
+    /// The single model a regroup left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
@@ -165,6 +221,13 @@ pub struct Model {
     pub dim_d: u32,
     #[serde(rename = "dimH")]
     pub dim_h: u32,
+    // Only `get_model` fills these; they are left out of the JSON when empty.
+    /// For a folder model that would split into two or more models.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "splitPreview")]
+    pub split_preview: Option<SplitPreview>,
+    /// The split folder this model is listed from.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "splitOf")]
+    pub split_of: Option<SplitLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

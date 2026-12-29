@@ -2,8 +2,8 @@
    The dataset lives here so it can be swapped from mock → Rust index at runtime. */
 
 import { create } from "zustand";
-import type { Route, Dataset, Library, Model, ModelFile, Plate, PrintStatus } from "../data/types";
-import { MOCK_DATASET, mockPlates, mockSetPlatePrinted } from "../data/mock";
+import type { Route, Dataset, Library, Model, ModelFile, Plate, PrintStatus, EditOutcome, SplitResult, RegroupResult, SplitKey, SplitLink, SplitFolderInfo } from "../data/types";
+import { MOCK_DATASET, mockPlates, mockSetPlatePrinted, mockSplitDataset, mockSplitRead, mockSplitFolder, mockRegroupFolder, mockListSplitFolders, mockGetSplitFolder } from "../data/mock";
 import { isTauri, api, loadConvert } from "./tauri";
 import { searchKey, needsIndex, type Settled } from "./search";
 import { fmtNum } from "./format";
@@ -89,7 +89,32 @@ interface AppState {
   setData: (d: Dataset) => void;
   setLibraries: (l: Library[]) => void;
   applyScanProgress: (p: ScanProgress) => void;
+  /** Resolves once a read sent after the call is published or has failed. */
   refresh: () => Promise<void>;
+  /** Moves each time a refresh is published. */
+  revision: number;
+  /** Submissions out, by library; while one is, offer no other for that library.
+      `origin` is the page it leads on from, null once it may not move the app. */
+  edits: Record<string, { origin: Route | null }>;
+  splitFolder: (lib: string, modelId: string) => Promise<EditOutcome<SplitResult>>;
+  regroupFolder: (lib: string, rel: string) => Promise<EditOutcome<RegroupResult>>;
+  /** The dialog was closed: the submission goes on but no longer moves the app. */
+  closeEdit: (lib: string) => void;
+  /** Models a committed split took off the list, by id, until listed again. A page
+      still on one says the folder was split instead of redirecting. */
+  replaced: Record<string, SplitKey>;
+  /** An edit was committed and the list could not be read since. */
+  stale: boolean;
+  /** Read the list again; edits nothing. */
+  retryRefresh: () => Promise<void>;
+  /** The split folder page's data; null until a page asked. Read it only when
+      `lib` and `rel` match the page's. */
+  splitView: SplitView | null;
+  /** Load (or load again) one split folder; its members are listed models only. */
+  getSplitFolder: (lib: string, rel: string) => Promise<void>;
+  /** The split choices for the Libraries page; null until it asked. */
+  splitList: SplitList | null;
+  listSplitFolders: () => Promise<void>;
 
   /** Rename a creator (persisted under Tauri; survives rescans). */
   renameCreator: (id: string, name: string) => Promise<void>;
@@ -215,6 +240,311 @@ async function resolveAssets(data: Dataset, prevThumbs: Record<string, string>) 
   return { data, seeded };
 }
 
+/* ── Publication: which answer may reach the screen ──
+   Dataset answers come back in any order. `epoch` moves when an edit (split or
+   regroup) starts or settles and when a status write settles; an answer asked for
+   before such a move describes an older library and is not shown, and neither is
+   one that ends while an edit is out. Starting a refresh does not move it, or a
+   steady stream of them would leave none to show. */
+let epoch = 0;
+let editing = 0;  // edits sent and not yet settled
+let editMark = 0; // moves when an edit settles; a detail read during one may be newer than the list
+
+/** May an answer asked for at epoch `since` still be shown? */
+const current = (since: number) => editing === 0 && since === epoch;
+
+/** The one way a dataset answer reaches the screen. A list ends every wait for
+    one, and the split page's members are cut to the listed models, all in the
+    same update. */
+function publish(since: number, patch: () => Partial<AppState>): boolean {
+  if (!current(since)) return false;
+  const next = patch();
+  const rows = next.data?.MODELS;
+  if (rows) {
+    const { splitView, replaced } = useApp.getState();
+    gated.clear();
+    next.stale = false;
+    // The notice on the split page goes with the list that ends it.
+    if (splitView?.state === "stale") next.splitView = null;
+    else if (splitView?.state === "ready") next.splitView = { ...splitView, folder: listedMembers(splitView.folder, rows) };
+    next.replaced = Object.fromEntries(Object.entries(replaced).filter(([id]) => !rows.some((m) => m.id === id)));
+  }
+  useApp.setState(next);
+  return true;
+}
+
+/** A write's list. If it ends a wait, the cached details go as at a refresh, and
+    what was held back is read again. */
+function publishWrite(since: number, patch: () => Partial<AppState>): boolean {
+  const waited = gated.size > 0;
+  const shown = publish(since, () => (waited ? { ...patch(), details: {} } : patch()));
+  if (shown && waited) reload();
+  return shown;
+}
+
+function beginEdit() {
+  editing++;
+  epoch++;
+}
+
+function settleEdit() {
+  editing--;
+  epoch++;
+  editMark++;
+  if (editing === 0) held = false;
+}
+
+/* ── Refresh: one read at a time ──
+   A request made while a read is out is answered by the next one. A read that is
+   not shown passes its callers on to the next, so each caller is settled by a
+   publication or a failure of a read made after its request. */
+interface Waiter {
+  done: (shown: boolean) => void;
+  /** What to write together with the publication that answers this caller;
+      `patch` is what that publication already holds. */
+  arrive?: (rows: Model[], patch: Partial<AppState>) => Partial<AppState>;
+  /** The caller has a committed edit to show: if its read fails and no write has
+      shown the list by then, the notice stays. */
+  committed?: boolean;
+}
+let queue: Waiter[] = []; // callers the next read answers
+let reading = false;
+let held = false;         // a read ended inside an edit: the next waits for it to settle
+
+/** Ask for a read; resolves true once one is published, false if it failed. */
+function requestRefresh(hooks?: Omit<Waiter, "done">): Promise<boolean> {
+  return new Promise((done) => {
+    queue.push({ ...hooks, done });
+    void pump();
+  });
+}
+
+async function readDataset() {
+  if (!isTauri) {
+    await mockSplitRead();
+    // Applied to what is on screen now, so local browser edits are kept.
+    const { data, thumbs } = useApp.getState();
+    return { data: mockSplitDataset(data), seeded: thumbs, libraries: undefined };
+  }
+  const [raw, libraries] = await Promise.all([api.getDataset(), api.listLibraries()]);
+  return { ...(await resolveAssets(raw, useApp.getState().thumbs)), libraries };
+}
+
+async function pump() {
+  if (reading || held || queue.length === 0) return;
+  reading = true;
+  const batch = queue.splice(0);
+  const since = epoch;
+  useApp.setState({ loading: true });
+  let answer: Awaited<ReturnType<typeof readDataset>> | undefined;
+  try {
+    answer = await readDataset();
+  } catch (e) {
+    console.error("refresh failed", e);
+  }
+  reading = false;
+  if (!current(since)) {
+    // Overtaken: neither its list nor its failure says anything about now.
+    queue = batch.concat(queue);
+    held = editing > 0;
+    useApp.setState({ loading: false });
+    void pump();
+    return;
+  }
+  let shown = false;
+  try {
+    if (answer) {
+      const { data, seeded, libraries } = answer;
+      shown = publish(since, () => {
+        const s = useApp.getState();
+        // Drop cached hydrations — a rescan may have changed a model's files/parts.
+        const patch: Partial<AppState> = {
+          data, thumbs: seeded, details: {}, fav: s.fav.filter((id) => data.MODELS.some((m) => m.id === id)),
+          revision: s.revision + 1, loading: false, ready: true,
+        };
+        if (libraries) patch.libraries = libraries;
+        for (const w of batch) Object.assign(patch, w.arrive?.(data.MODELS, patch));
+        return patch;
+      });
+      reissue();
+      // Kick a gentle, throttled background pass to render thumbnails for any
+      // image-less models that still need one (off the main thread, ≤2 at a time).
+      // Folder-image models are handled by the Rust scanner's downscale cache, so
+      // browsing only ever reads LOCAL assets — never streams off a network share.
+      if (isTauri) import("../three/thumbs").then(({ sweepThumbs }) => sweepThumbs(data.MODELS)).catch(() => {});
+    } else {
+      // `ready` flips true even on failure so the boot splash never traps the user.
+      useApp.setState({ loading: false, ready: true });
+      if (batch.some((w) => w.committed)) gateFailed();
+    }
+    reload();
+  } finally {
+    batch.forEach((w) => w.done(shown));
+    void pump();
+  }
+}
+
+/** Fetch again what the screen shows beside the dataset. */
+function reload() {
+  const { route, data, hydrateModel, getSplitFolder, listSplitFolders } = useApp.getState();
+  if (route.name === "model" && data.MODELS.some((m) => m.id === route.id)) void hydrateModel(route.id);
+  if (route.name === "split") void getSplitFolder(route.lib, route.rel);
+  if (route.name === "storage") void listSplitFolders();
+}
+
+/** A mutating command's rebuilt dataset. If it was overtaken it is not shown, and
+    the list is read again instead. */
+async function runWrite<T>(call: () => Promise<T>, datasetOf: (answer: T) => Dataset) {
+  const since = epoch;
+  const answer = await call();
+  const { data, seeded } = await resolveAssets(datasetOf(answer), useApp.getState().thumbs);
+  const shown = publishWrite(since, () => ({ data, thumbs: seeded }));
+  if (!shown) await requestRefresh();
+  return { answer, shown };
+}
+
+/* ── What the screens show beside the dataset: members and choices ──
+   Read again with each new list. An answer is dropped when a newer one is already
+   shown, when another folder was asked for since, or when a commit made it wrong.
+   Leaving for a page that asks for none drops nothing: the late answer is still
+   stored, so a page uses `splitView` only when `lib` and `rel` are its own.
+   Nor is an answer dropped because a newer read is out: under a stream of lists
+   that would show none. */
+/** The split folder page. "loading" and "stale" also stand for the time between a
+    commit and the list that shows it. */
+export type SplitView = SplitKey & (
+  | { state: "loading" }
+  /** The commit is in but the list could not be read: show the notice. */
+  | { state: "stale" }
+  | { state: "error"; error: string }
+  | { state: "ready"; folder: SplitFolderInfo }
+);
+export interface SplitList {
+  state: "loading" | "ready" | "error";
+  /** The last list read; kept while reading again and after a failure. */
+  items: SplitLink[];
+  error?: string;
+}
+
+/** Libraries with a commit the list does not show yet: their members wait. */
+const gated = new Map<string, "loading" | "stale">();
+let viewSeq = 0, viewFloor = 0; // members reads sent; those up to the floor are old
+let listSeq = 0, listFloor = 0; // the same for the choices
+
+const sameFolder = (a: SplitKey | null, b: SplitKey) => a?.lib === b.lib && a.rel === b.rel;
+
+function listedMembers(folder: SplitFolderInfo, rows: Model[]): SplitFolderInfo {
+  const ids = new Set(rows.map((m) => m.id));
+  return { ...folder, members: folder.members.filter((m) => ids.has(m.id)) };
+}
+
+/** A commit landed: nothing read before it says what the library holds now. */
+function gate(lib: string) {
+  gated.set(lib, "loading");
+  listFloor = listSeq;
+  const { splitView } = useApp.getState();
+  if (splitView?.lib !== lib) return;
+  viewFloor = viewSeq;
+  useApp.setState({ splitView: { lib, rel: splitView.rel, state: "loading" } });
+}
+
+/** The read that should have shown a commit failed. A write may have shown it
+    meanwhile: then nothing is held back and there is nothing to report. */
+function gateFailed() {
+  if (gated.size === 0) return;
+  for (const lib of gated.keys()) gated.set(lib, "stale");
+  const { splitView } = useApp.getState();
+  useApp.setState({
+    stale: true,
+    ...(splitView && gated.has(splitView.lib)
+      ? { splitView: { lib: splitView.lib, rel: splitView.rel, state: "stale" } } : {}),
+  });
+}
+
+/* ── Split and regroup: one submission at a time per library ──
+   The store, not the dialog, holds where a submission leads: closing the dialog
+   or going elsewhere drops the navigation and nothing else. */
+const BUSY_EDIT = "Trove is already changing this library. Try again when it finishes.";
+const UPDATE_FAILED = "Trove couldn't update this folder.";
+const FORGOTTEN = "Split forgotten. Listed models haven't changed. The next scan of this library checks the folder again.";
+
+/** The route is changing: every submission out lets go of its page, for good. */
+const letGo = (edits: AppState["edits"]): AppState["edits"] =>
+  Object.fromEntries(Object.keys(edits).map((lib) => [lib, { origin: null }]));
+
+/** Neither closed nor left. `nav` and the store's own moves clear `origin`; the
+    comparison also catches a route set any other way. */
+const attached = (lib: string) => {
+  const { edits, route } = useApp.getState();
+  return edits[lib]?.origin === route;
+};
+
+/** Send one edit and settle it: a refusal is answered here, a result by `show`.
+    The library stays busy until the list has been read again. */
+async function submit<R extends SplitResult | RegroupResult>(
+  lib: string,
+  command: () => Promise<R>,
+  show: (result: R) => Promise<EditOutcome<R>>,
+): Promise<EditOutcome<R>> {
+  const { edits, route } = useApp.getState();
+  if (edits[lib]) return { outcome: "refused", message: BUSY_EDIT };
+  useApp.setState({ edits: { ...edits, [lib]: { origin: route } } });
+  beginEdit();
+  try {
+    let result: R;
+    try {
+      result = await command();
+    } catch (e) {
+      settleEdit();
+      const message = typeof e === "string" ? e : UPDATE_FAILED;
+      // A refusal may have changed the library's status. A failed read is not reported,
+      // and while another library's edit holds the reads the answer does not wait.
+      const read = requestRefresh();
+      if (editing === 0) await read;
+      // Inline needs the dialog, and its page may have gone with that read.
+      const { route: page, data: list } = useApp.getState();
+      const gone = page.name === "model" && !list.MODELS.some((m) => m.id === page.id);
+      if (!attached(lib) || gone) useApp.getState().toast(message);
+      return { outcome: "refused", message };
+    }
+    settleEdit();
+    gate(lib);
+    return await show(result);
+  } finally {
+    const { [lib]: _done, ...rest } = useApp.getState().edits;
+    useApp.setState({ edits: rest });
+  }
+}
+
+/* ── Detail records ── */
+const hydrations = new Map<string, { revision: number; editMark: number; run: Promise<void> }>();
+
+async function readDetail(id: string, revision: number, mark: number) {
+  try {
+    const full = await api.getModel(id);
+    if (!full) return;
+    // Resolve the cached image paths to asset URLs (same as resolveAssets) so the
+    // detail poster works; the file/folder paths stay raw (used via Tauri at click).
+    const conv = await loadConvert();
+    const s = useApp.getState();
+    // Asked before an edit that has settled since: it may describe a model that is no longer listed.
+    if (mark !== editMark) return;
+    // A read made for an older list does not replace one made since.
+    if (revision !== s.revision && s.details[id]) return;
+    const ready: Model = {
+      ...full,
+      thumb: full.thumb ? conv(full.thumb) : undefined,
+      preview: full.preview ? conv(full.preview) : undefined,
+      // The dataset row is authoritative for status: an edit made while this
+      // fetch was in flight must not be undone by the older snapshot.
+      printStatus: s.data.MODELS.find((m) => m.id === id)?.printStatus ?? "",
+    };
+    useApp.setState({ details: { ...s.details, [id]: ready } });
+  } catch (e) {
+    console.error("hydrateModel failed", id, e);
+  }
+}
+
 /** Tail of the print-status write queue (see `setPrintStatus`). */
 let statusChain: Promise<void> = Promise.resolve();
 
@@ -269,6 +599,10 @@ export const DEFAULT_SHORTCUT = "CommandOrControl+Shift+Space";
 const load = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const save = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
 
+/** What is listed before the first read: in the browser, the mock with its split
+    choices already applied. */
+const firstData = isTauri ? MOCK_DATASET : mockSplitDataset(MOCK_DATASET);
+
 export const useApp = create<AppState>((set, get) => ({
   // Show onboarding on genuine first run (no completion flag persisted yet).
   // VITE_FORCE_ONBOARDING=1 forces it on every boot (for testing the flow).
@@ -276,7 +610,7 @@ export const useApp = create<AppState>((set, get) => ({
   route: { name: "library" },
   query: "",
   settled: { query: "", by: "client" },
-  fav: MOCK_DATASET.MODELS.filter((m) => m.liked).map((m) => m.id),
+  fav: firstData.MODELS.filter((m) => m.liked).map((m) => m.id),
   sidebarOpen: false,
   searchOpen: false,
   toastMsg: null,
@@ -285,7 +619,7 @@ export const useApp = create<AppState>((set, get) => ({
   quickfindShortcut: load(SHORTCUT_KEY) || DEFAULT_SHORTCUT,
   updateVersion: null,
 
-  data: MOCK_DATASET,
+  data: firstData,
   libraries: [],
   loading: false,
   // Browser/mock data is ready instantly; under Tauri we wait for the first load.
@@ -295,9 +629,15 @@ export const useApp = create<AppState>((set, get) => ({
   scan: null,
   plates: null,
   platesPending: {},
+  revision: 0,
+  edits: {},
+  stale: false,
+  replaced: {},
+  splitView: null,
+  splitList: null,
 
   setPhase: (phase) => set({ phase }),
-  nav: (route) => set({ route, sidebarOpen: false }),
+  nav: (route) => set((s) => ({ route, sidebarOpen: false, edits: letGo(s.edits) })),
   setQuery: (query) => {
     const key = searchKey(query);
     // The same trimmed text (a trailing space): what is waiting, sent or settled
@@ -330,7 +670,8 @@ export const useApp = create<AppState>((set, get) => ({
   toast: (toastMsg) => {
     set({ toastMsg });
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => set({ toastMsg: null }), 2200);
+    // Long enough to read: the long messages are two sentences and more.
+    toastTimer = setTimeout(() => set({ toastMsg: null }), Math.max(2200, 60 * toastMsg.length));
   },
   clearToast: () => set({ toastMsg: null }),
   toggleTheme: () => set((s) => { const tweaks = { ...s.tweaks, dark: !s.tweaks.dark }; saveTweaks(tweaks); return { tweaks }; }),
@@ -353,8 +694,10 @@ export const useApp = create<AppState>((set, get) => ({
             }
           : l
       ),
-      // …and drive the live sidebar indicator (cleared when the scan finishes).
-      scan: p.done ? null : { libId: p.libId, phase: p.phase, files: p.files, models: p.models },
+      // …and drive the live sidebar indicator. A "done" clears it only for the library
+      // it shows: a repair can end while another library is still scanning.
+      scan: !p.done ? { libId: p.libId, phase: p.phase, files: p.files, models: p.models }
+        : s.scan?.libId === p.libId ? null : s.scan,
     }));
     // Completion toast only when the scan actually changed something — keeps
     // no-op/background rescans silent (no more phantom "Indexed N" spam).
@@ -364,58 +707,108 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
   refresh: async () => {
-    if (!isTauri) return;
-    set({ loading: true });
-    try {
-      const [raw, libraries] = await Promise.all([api.getDataset(), api.listLibraries()]);
-      const { data, seeded } = await resolveAssets(raw, get().thumbs);
-      // Drop cached hydrations — a rescan may have changed a model's files/parts.
-      set({ data, libraries, thumbs: seeded, details: {}, fav: get().fav.filter((id) => data.MODELS.some((m) => m.id === id)) });
-      reissue();
-      // Kick a gentle, throttled background pass to render thumbnails for any
-      // image-less models that still need one (off the main thread, ≤2 at a time).
-      // Folder-image models are handled by the Rust scanner's downscale cache, so
-      // browsing only ever reads LOCAL assets — never streams off a network share.
-      import("../three/thumbs").then(({ sweepThumbs }) => sweepThumbs(data.MODELS)).catch(() => {});
-    } catch (e) {
-      console.error("refresh failed", e);
-    } finally {
-      // `ready` flips true even on failure so the boot splash never traps the user.
-      set({ loading: false, ready: true });
-    }
+    await requestRefresh();
   },
 
-  hydrateModel: async (id) => {
-    // Mock/browser models are already full; only Tauri's slim grid needs hydration.
-    if (!isTauri || useApp.getState().details[id]) return;
-    try {
-      const full = await api.getModel(id);
-      if (!full) return;
-      // Resolve the cached image paths to asset URLs (same as resolveAssets) so the
-      // detail poster works; the file/folder paths stay raw (used via Tauri at click).
-      const conv = await loadConvert();
-      const ready: Model = {
-        ...full,
-        thumb: full.thumb ? conv(full.thumb) : undefined,
-        preview: full.preview ? conv(full.preview) : undefined,
-        // The dataset row is authoritative for status: an edit made while this
-        // fetch was in flight must not be undone by the older snapshot.
-        printStatus: get().data.MODELS.find((m) => m.id === id)?.printStatus ?? "",
-      };
-      set((s) => ({ details: { ...s.details, [id]: ready } }));
-    } catch (e) {
-      console.error("hydrateModel failed", id, e);
+  splitFolder: (lib, modelId) =>
+    submit(lib, () => (isTauri ? api.splitFolder(lib, modelId) : mockSplitFolder(lib, modelId)), async (result) => {
+      // The split page can open at once; its members wait for the list.
+      const routed = attached(lib);
+      const { rel } = result;
+      set((s) => ({ replaced: { ...s.replaced, [modelId]: { lib, rel } } }));
+      if (routed) viewFloor = viewSeq; // an answer for another folder must not replace this one
+      if (routed) {
+        set((s) => ({
+          route: { name: "split", lib, rel }, sidebarOpen: false, edits: letGo(s.edits),
+          splitView: { lib, rel, state: "loading" },
+        }));
+      } else get().toast("Folder split.");
+      return (await requestRefresh({ committed: true })) ? result : { outcome: "stale" as const, result };
+    }),
+  regroupFolder: (lib, rel) =>
+    submit(lib, () => (isTauri ? api.regroupFolder(lib, rel) : mockRegroupFolder(lib, rel)), async (result) => {
+      if (result.outcome === "forgotten") get().toast(FORGOTTEN);
+      let routed = false;
+      // The page moves in the same update that brings the new list, never before it.
+      const shown = await requestRefresh({
+        committed: true,
+        arrive: (rows, patch) => {
+          // Another submission moving with this same list has taken the page along.
+          if (patch.route || !attached(lib)) return {};
+          routed = true;
+          const left = result.modelId;
+          const to: Route = left && rows.some((m) => m.id === left) ? { name: "model", id: left } : { name: "library" };
+          return { route: to, sidebarOpen: false, edits: letGo(get().edits) };
+        },
+      });
+      if (!routed && !attached(lib) && result.outcome === "done") get().toast("Folder regrouped.");
+      return shown ? result : { outcome: "stale" as const, result };
+    }),
+  closeEdit: (lib) => {
+    const { edits } = get();
+    if (edits[lib]) set({ edits: { ...edits, [lib]: { origin: null } } });
+  },
+  retryRefresh: () => get().refresh(),
+
+  getSplitFolder: async (lib, rel) => {
+    const seq = ++viewSeq;
+    const shown = get().splitView;
+    const same = sameFolder(shown, { lib, rel });
+    if (!same) viewFloor = seq - 1;
+    const wait = gated.get(lib);
+    if (wait) {
+      set({ splitView: { lib, rel, state: wait } });
+      return;
     }
+    // A reload keeps the members on screen until the answer is in.
+    if (!(same && shown?.state === "ready")) set({ splitView: { lib, rel, state: "loading" } });
+    let next: SplitView;
+    try {
+      const folder = await (isTauri ? api.getSplitFolder(lib, rel) : mockGetSplitFolder(lib, rel));
+      next = { lib, rel, state: "ready", folder: listedMembers(folder, get().data.MODELS) };
+    } catch (e) {
+      next = { lib, rel, state: "error", error: String(e) };
+    }
+    if (seq <= viewFloor) return;
+    viewFloor = seq;
+    set({ splitView: next });
+  },
+
+  listSplitFolders: async () => {
+    const seq = ++listSeq;
+    const had = get().splitList;
+    const items = had?.items ?? [];
+    if (had?.state !== "ready") set({ splitList: { state: "loading", items } });
+    let next: SplitList;
+    try {
+      next = { state: "ready", items: await (isTauri ? api.listSplitFolders() : mockListSplitFolders()) };
+    } catch (e) {
+      next = { state: "error", items, error: String(e) };
+    }
+    if (seq <= listFloor) return;
+    listFloor = seq;
+    set({ splitList: next });
+  },
+
+  hydrateModel: (id) => {
+    // Mock/browser models are already full; only Tauri's slim grid needs hydration.
+    if (!isTauri || get().details[id]) return Promise.resolve();
+    const { revision } = get();
+    const out = hydrations.get(id);
+    if (out && out.revision === revision && out.editMark === editMark) return out.run;
+    const run: Promise<void> = readDetail(id, revision, editMark).finally(() => {
+      if (hydrations.get(id)?.run === run) hydrations.delete(id);
+    });
+    hydrations.set(id, { revision, editMark, run });
+    return run;
   },
 
   // Apply a freshly-rebuilt dataset coming back from a mutating command (creator
   // rename, collection edits). Resolves asset URLs the same way refresh does.
   renameCreator: async (id, name) => {
     if (isTauri) {
-      const raw = await api.renameCreator(id, name);
-      const { data, seeded } = await resolveAssets(raw, get().thumbs);
-      set({ data, thumbs: seeded });
-      reissue(); // creator names are ranked
+      const { shown } = await runWrite(() => api.renameCreator(id, name), (d) => d);
+      if (shown) reissue(); // creator names are ranked
     } else {
       const d = get().data;
       set({ data: { ...d, CREATORS: d.CREATORS.map((c) => (c.id === id ? { ...c, name } : c)) } });
@@ -425,10 +818,8 @@ export const useApp = create<AppState>((set, get) => ({
     const nm = name.trim();
     if (!nm) return null;
     if (isTauri) {
-      const [id, raw] = await api.createCollection(nm);
-      const { data, seeded } = await resolveAssets(raw, get().thumbs);
-      set({ data, thumbs: seeded });
-      return id;
+      const { answer } = await runWrite(() => api.createCollection(nm), ([, d]) => d);
+      return answer[0];
     }
     const d = get().data;
     const id = "uc" + Date.now().toString(36);
@@ -438,27 +829,21 @@ export const useApp = create<AppState>((set, get) => ({
   },
   addToCollection: async (collectionId, modelId) => {
     if (isTauri) {
-      const raw = await api.addToCollection(collectionId, modelId);
-      const { data, seeded } = await resolveAssets(raw, get().thumbs);
-      set({ data, thumbs: seeded });
+      await runWrite(() => api.addToCollection(collectionId, modelId), (d) => d);
     } else {
       set({ data: mutateMembers(get().data, collectionId, (ms) => (ms.includes(modelId) ? ms : [...ms, modelId])) });
     }
   },
   removeFromCollection: async (collectionId, modelId) => {
     if (isTauri) {
-      const raw = await api.removeFromCollection(collectionId, modelId);
-      const { data, seeded } = await resolveAssets(raw, get().thumbs);
-      set({ data, thumbs: seeded });
+      await runWrite(() => api.removeFromCollection(collectionId, modelId), (d) => d);
     } else {
       set({ data: mutateMembers(get().data, collectionId, (ms) => ms.filter((x) => x !== modelId)) });
     }
   },
   deleteCollection: async (id) => {
     if (isTauri) {
-      const raw = await api.deleteCollection(id);
-      const { data, seeded } = await resolveAssets(raw, get().thumbs);
-      set({ data, thumbs: seeded });
+      await runWrite(() => api.deleteCollection(id), (d) => d);
     } else {
       const d = get().data;
       set({ data: { ...d, COLLECTIONS: d.COLLECTIONS.filter((c) => c.id !== id) } });
@@ -470,13 +855,27 @@ export const useApp = create<AppState>((set, get) => ({
     // keeps `parts` the same reference, so nothing keyed on it resets.
     const patchDetail = (s: AppState) =>
       s.details[modelId] ? { details: { ...s.details, [modelId]: { ...s.details[modelId], printStatus: status } } } : {};
+    // The status on the rows already listed; adds and removes none.
+    const patchRows = (s: AppState) => ({
+      data: { ...s.data, MODELS: s.data.MODELS.map((m) => (m.id === modelId ? { ...m, printStatus: status } : m)) },
+      ...patchDetail(s),
+    });
     if (isTauri) {
       const write = async () => {
+        const since = epoch;
         try {
           const raw = await api.setPrintStatus(modelId, status);
           const { data, seeded } = await resolveAssets(raw, get().thumbs);
-          set((s) => ({ data, thumbs: seeded, ...patchDetail(s) }));
+          // Judged against the epoch it was asked at; only then does its own settling move it.
+          const shown = publishWrite(since, () => ({ data, thumbs: seeded, ...patchDetail(get()) }));
+          epoch++;
+          if (!shown) {
+            set(patchRows);
+            // Not awaited: the next status write need not wait for the list.
+            void requestRefresh();
+          }
         } catch (e) {
+          epoch++;
           get().toast(String(e));
         }
       };
@@ -487,10 +886,7 @@ export const useApp = create<AppState>((set, get) => ({
       statusChain = run;
       await run;
     } else {
-      set((s) => ({
-        data: { ...s.data, MODELS: s.data.MODELS.map((m) => (m.id === modelId ? { ...m, printStatus: status } : m)) },
-        ...patchDetail(s),
-      }));
+      set(patchRows);
     }
   },
 

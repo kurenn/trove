@@ -6,25 +6,116 @@ use crate::model::*;
 use crate::plates;
 use crate::search_index::SearchIndex;
 use crate::thumbgen;
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, UNIX_EPOCH};
 use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
 /// Per-library cancellation flags so a scan can be stopped (e.g. on eject) and
-/// so a new scan supersedes an in-flight one for the same library.
+/// so a new scan supersedes an in-flight one for the same library. One job holds a
+/// library at a time. Its flag is set when it is stopped or replaced, and the job
+/// rechecks it inside the database lock before each write (`lock_for_write`), except
+/// the search rebuild.
+/// The map lock is never held while waiting for the database.
 #[derive(Default)]
-pub struct ScanFlags(Mutex<HashMap<String, (Arc<AtomicBool>, bool)>>, Mutex<HashMap<String, Instant>>);
+pub struct ScanFlags(Mutex<HashMap<String, (Arc<AtomicBool>, Claim)>>, Mutex<HashMap<String, Instant>>);
+
+/// What holds a library.
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    /// A scan, asked for by the user or by the folder watcher.
+    Ordinary,
+    /// A picture repair, which gives way to an edit.
+    Repair,
+    /// A change to how a library is grouped, which keeps scans and other edits out.
+    Edit,
+}
 
 pub(crate) enum WatchDecision { Claimed(Arc<AtomicBool>), Retry, Drop }
 
+/// Releases a claim when dropped, so that no exit, a panic included, leaves the library
+/// claimed. A claim that was replaced is left to its successor.
+struct Release<'a> {
+    flags: &'a ScanFlags,
+    id: &'a str,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.flags.release(self.id, &self.flag);
+    }
+}
+
+/// Closes a picture repair's progress indicator if the repair unwinds while it is open,
+/// with the totals the repair started with. It is declared after the repair's `Release`,
+/// so it is dropped first, while the claim is still there for `events` to check.
+struct CloseOnUnwind<'a> {
+    events: &'a dyn Fn(ScanEvent),
+    id: &'a str,
+    totals: (u32, u32),
+    open: bool,
+}
+
+impl Drop for CloseOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let (models, files) = self.totals;
+            // A panic that escaped from here, during another, would abort the app.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                emit_progress(self.events, self.id, models, files, true, false, "done", 0)
+            }));
+        }
+    }
+}
+
+/// Why a library can't be changed right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EditRefusal { Scanning, Editing }
+
+impl EditRefusal {
+    fn message(&self) -> &'static str {
+        match self {
+            EditRefusal::Scanning => "Trove is scanning this library. Try again when it finishes, or stop the scan first.",
+            EditRefusal::Editing => "Trove is already changing this library. Try again when it finishes.",
+        }
+    }
+}
+
 impl ScanFlags {
+    /// Claim a library for an edit. A scan or another edit keeps it; a picture repair is
+    /// stopped and replaced, and `events` closes its progress indicator for it.
+    fn claim_edit(&self, id: &str, events: &dyn Fn(ScanEvent)) -> Result<Arc<AtomicBool>, EditRefusal> {
+        let mut map = self.0.lock().unwrap();
+        match map.get(id) {
+            Some((_, Claim::Ordinary)) => return Err(EditRefusal::Scanning),
+            Some((_, Claim::Edit)) => return Err(EditRefusal::Editing),
+            Some((repair, Claim::Repair)) => {
+                repair.store(true, Ordering::SeqCst);
+                // Under the map lock, so that no progress of the repair can follow it.
+                emit_progress(events, id, 0, 0, true, false, "previews", 0);
+            }
+            None => {}
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(id.to_string(), (flag.clone(), Claim::Edit));
+        Ok(flag)
+    }
+    /// Run `publish` only while `flag` is still the claim on `id`. Nothing can replace the
+    /// job while it runs; a stopped job that was not replaced still publishes.
+    fn while_current(&self, id: &str, flag: &Arc<AtomicBool>, publish: impl FnOnce()) {
+        let map = self.claims_after_panic();
+        if map.get(id).map_or(false, |(current, _)| Arc::ptr_eq(current, flag)) {
+            publish();
+        }
+    }
     /// Cancel any running scan for `id` and hand back a fresh flag for a new one.
     fn fresh(&self, id: &str) -> Arc<AtomicBool> {
         let mut map = self.0.lock().unwrap();
@@ -32,12 +123,12 @@ impl ScanFlags {
             old.store(true, Ordering::SeqCst);
         }
         let flag = Arc::new(AtomicBool::new(false));
-        map.insert(id.to_string(), (flag.clone(), false));
+        map.insert(id.to_string(), (flag.clone(), Claim::Ordinary));
         flag
     }
-    /// Claim an idle library without superseding a scan.
+    /// Claim an idle library for a picture repair, without superseding anything.
     fn try_claim(&self, id: &str) -> Option<Arc<AtomicBool>> {
-        self.claim_idle(id, true)
+        self.claim_idle(id, Claim::Repair)
     }
     /// Compare the Stop time and claim under the same active-map lock as Stop.
     pub(crate) fn watcher_decision(&self, id: &str, event: Instant, exists: bool) -> WatchDecision {
@@ -45,30 +136,38 @@ impl ScanFlags {
         if !exists || self.1.lock().unwrap().get(id).map_or(false, |stop| event <= *stop) { return WatchDecision::Drop; }
         if map.contains_key(id) { return WatchDecision::Retry; }
         let flag = Arc::new(AtomicBool::new(false));
-        map.insert(id.to_string(), (flag.clone(), false));
+        map.insert(id.to_string(), (flag.clone(), Claim::Ordinary));
         WatchDecision::Claimed(flag)
     }
-    fn claim_idle(&self, id: &str, repair: bool) -> Option<Arc<AtomicBool>> {
+    fn claim_idle(&self, id: &str, claim: Claim) -> Option<Arc<AtomicBool>> {
         let mut map = self.0.lock().unwrap();
         if map.contains_key(id) { return None; }
         let flag = Arc::new(AtomicBool::new(false));
-        map.insert(id.to_string(), (flag.clone(), repair));
+        map.insert(id.to_string(), (flag.clone(), claim));
         Some(flag)
     }
     pub(crate) fn release(&self, id: &str, flag: &Arc<AtomicBool>) {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.claims_after_panic();
         if map.get(id).map_or(false, |(current, _)| Arc::ptr_eq(current, flag)) {
             map.remove(id);
         }
     }
+    /// The claim map, even after a panic while it was held: each change to it is a single
+    /// insert or remove, so it is never left half made. For what also runs while a panic
+    /// unwinds, where a second one would abort the app.
+    fn claims_after_panic(&self) -> MutexGuard<'_, HashMap<String, (Arc<AtomicBool>, Claim)>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Stop whatever holds `id`. Only a scan records `stop`, which makes the watcher drop
+    /// earlier events. True when the holder was not a scan.
     fn cancel(&self, id: &str, stop: Option<Instant>) -> bool {
         let map = self.0.lock().unwrap();
-        if let Some((f, repair)) = map.get(id) {
+        if let Some((f, claim)) = map.get(id) {
             f.store(true, Ordering::SeqCst);
-            if let (false, Some(time)) = (*repair, stop) {
+            if let (Claim::Ordinary, Some(time)) = (*claim, stop) {
                 self.1.lock().unwrap().entry(id.to_string()).and_modify(|old| *old = (*old).max(time)).or_insert(time);
             }
-            *repair
+            *claim != Claim::Ordinary
         } else {
             false
         }
@@ -89,11 +188,24 @@ struct ScanProgress {
     changed: u32,
 }
 
-fn emit_progress(app: &tauri::AppHandle, lib_id: &str, models: u32, files: u32, done: bool, cancelled: bool, phase: &str, changed: u32) {
-    let _ = app.emit(
-        "scan-progress",
+/// What a scan or a picture repair tells the window. They take the sink as an argument,
+/// so that they run without one.
+enum ScanEvent {
+    Progress(ScanProgress),
+    DatasetChanged,
+}
+
+fn app_events(app: &tauri::AppHandle) -> impl Fn(ScanEvent) + '_ {
+    move |event| match event {
+        ScanEvent::Progress(progress) => { let _ = app.emit("scan-progress", progress); }
+        ScanEvent::DatasetChanged => { let _ = app.emit("dataset-changed", ()); }
+    }
+}
+
+fn emit_progress(events: &dyn Fn(ScanEvent), lib_id: &str, models: u32, files: u32, done: bool, cancelled: bool, phase: &str, changed: u32) {
+    events(ScanEvent::Progress(
         ScanProgress { lib_id: lib_id.to_string(), models, files, done, cancelled, phase: phase.to_string(), changed },
-    );
+    ));
 }
 
 const PRINTABLE: [&str; 5] = ["stl", "3mf", "obj", "step", "stp"];
@@ -491,12 +603,13 @@ fn unescape_octal(s: &str) -> String {
 }
 
 fn mtime_secs(p: &Path) -> i64 {
-    std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    try_mtime_secs(p).unwrap_or(0)
+}
+
+/// When `path` last changed, in whole seconds; an error if the filesystem won't say.
+fn try_mtime_secs(p: &Path) -> std::io::Result<i64> {
+    let modified = std::fs::metadata(p)?.modified()?;
+    Ok(modified.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
 }
 
 // ── scanning ─────────────────────────────────────────────────────────────────
@@ -579,10 +692,16 @@ struct ModelRecord {
     files: Vec<ScannedFile>,
 }
 
-/// Compute a model record for one directory (pure CPU/FS read; no DB).
-/// `mtime` is the directory's modification time (epoch secs) — used both for the
-/// "added" date and as the incremental-rescan change fingerprint.
+/// The record of a folder model. See `compute_keyed_record`.
 fn compute_record(root: &Path, dir: &Path, mtime: i64, files: Vec<ScannedFile>) -> ModelRecord {
+    compute_keyed_record(root, ModelKey { dir, stem: None }, mtime, files)
+}
+
+/// Compute a model record for a folder model or a file model (pure CPU/FS read; no DB).
+/// `mtime` is the folder's modification time (epoch secs) — used both for the
+/// "added" date and as the incremental-rescan change fingerprint.
+fn compute_keyed_record(root: &Path, key: ModelKey<'_>, mtime: i64, files: Vec<ScannedFile>) -> ModelRecord {
+    let dir = key.dir;
     let rel = dir.strip_prefix(root).unwrap_or(dir);
     let segs: Vec<String> = rel
         .components()
@@ -603,6 +722,8 @@ fn compute_record(root: &Path, dir: &Path, mtime: i64, files: Vec<ScannedFile>) 
     while named.len() > 1 && is_generic_segment(named[named.len() - 1]) {
         named.pop();
     }
+    // A file model is named by its stem, as one more segment that is never dropped.
+    named.extend(key.stem);
 
     let (creator_name, collection_name, model_name) = match named.len() {
         0 => ("Uncategorized".to_string(), String::new(), prettify(&file_name(root))),
@@ -612,7 +733,10 @@ fn compute_record(root: &Path, dir: &Path, mtime: i64, files: Vec<ScannedFile>) 
     };
 
     let folder = dir.to_string_lossy().to_string();
-    let model_id = format!("m{:x}", fnv1a(&folder));
+    let model_id = key.id();
+    // File models share their folder, so their looks come from their own id.
+    let look = if key.stem.is_some() { &model_id } else { &folder };
+    let (geometry, color) = (geometry_for(look), color_for(look));
     let added = iso_date(mtime);
     let printable: Vec<&ScannedFile> = files.iter().filter(|f| is_printable(&f.ext)).collect();
     let total_size: u64 = files.iter().map(|f| f.size).sum();
@@ -635,8 +759,8 @@ fn compute_record(root: &Path, dir: &Path, mtime: i64, files: Vec<ScannedFile>) 
         creator_name,
         collection_slug: slug(&collection_name),
         collection_name,
-        geometry: geometry_for(&folder),
-        color: color_for(&folder),
+        geometry,
+        color,
         supports,
         added,
         folder,
@@ -649,8 +773,18 @@ fn compute_record(root: &Path, dir: &Path, mtime: i64, files: Vec<ScannedFile>) 
     }
 }
 
-/// Insert one computed record (call inside a transaction).
+/// Insert one computed record (call inside a transaction). A scan lets a tag that
+/// can't be written go; `insert_record_strict` fails instead.
 fn insert_record(conn: &Connection, lib_id: &str, rec: &ModelRecord) -> rusqlite::Result<()> {
+    insert_rows(conn, lib_id, rec, false)
+}
+
+/// `insert_record` for a change that must be all or nothing: every error is returned.
+fn insert_record_strict(conn: &Connection, lib_id: &str, rec: &ModelRecord) -> rusqlite::Result<()> {
+    insert_rows(conn, lib_id, rec, true)
+}
+
+fn insert_rows(conn: &Connection, lib_id: &str, rec: &ModelRecord, strict: bool) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO models (id, library_id, name, creator, collection, geometry, color,
             license, source, source_url, supports, added, descr, folder, file_count, total_size, dir_mtime, preview)
@@ -674,16 +808,18 @@ fn insert_record(conn: &Connection, lib_id: &str, rec: &ModelRecord) -> rusqlite
         )?;
     }
     for t in &rec.tags {
-        let _ = conn.execute("INSERT OR IGNORE INTO tags (model_id, tag) VALUES (?1,?2)", params![rec.id, t]);
+        let tag = conn.execute("INSERT OR IGNORE INTO tags (model_id, tag) VALUES (?1,?2)", params![rec.id, t]);
+        if strict {
+            tag?;
+        }
     }
     Ok(())
 }
 
-/// Synchronous full scan into the given connection (one transaction). Drives the
-/// SAME `collect_tree` + `group_models` phases the live incremental scanner
-/// (`do_scan`) uses, so this test helper can never disagree with production about
-/// what counts as a model (candidacy, container/nesting absorption, the
-/// printable-or-`.blend` rule — see `group_models`). Used by tests; the live app
+/// Synchronous full scan into the given connection. Deletes the library's old
+/// models first, then inserts the newly grouped models in one transaction.
+/// Walks with `collect_tree`, like the live scanner, but groups with
+/// `group_models`, which applies no split choices. Used by tests; the live app
 /// uses `do_scan` (background, chunked, incremental).
 #[allow(dead_code)]
 fn persist_scan(conn: &mut Connection, lib_id: &str, root: &Path) -> rusqlite::Result<(u32, u32)> {
@@ -858,14 +994,28 @@ fn scan_parallel(
     }
 }
 
+/// The database writes a job makes while another job may take its work over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Publish { Rows, LostThumbs, Pending, PendingDone, ImageThumb, EmbeddedThumb, StlThumb, Edit }
+
+/// Lock the database for one of those writes, unless the job has lost its work by the
+/// time it holds the lock. A job that writes first is overwritten by its replacement, and
+/// one that comes second sees that it was replaced.
+fn lock_for_write<'a>(db: &'a Mutex<Connection>, cancel: &AtomicBool, _write: Publish) -> Option<MutexGuard<'a, Connection>> {
+    #[cfg(test)]
+    tests::before_write(_write);
+    let conn = db.lock().ok()?;
+    (!cancel.load(Ordering::SeqCst)).then_some(conn)
+}
+
 /// Upsert a batch of changed/new records in one short transaction (lock released
 /// after). DELETE-by-id first so a changed model fully replaces its prior rows
 /// (files/tags cascade); for a new model the delete is a harmless no-op.
-fn flush_batch(db: &Mutex<Connection>, lib_id: &str, batch: &mut Vec<ModelRecord>, counters: &Cell<(u32, u32)>) {
+fn flush_batch(db: &Mutex<Connection>, lib_id: &str, batch: &mut Vec<ModelRecord>, counters: &Cell<(u32, u32)>, cancel: &AtomicBool) {
     if batch.is_empty() {
         return;
     }
-    if let Ok(mut conn) = db.lock() {
+    if let Some(mut conn) = lock_for_write(db, cancel, Publish::Rows) {
         if let Ok(tx) = conn.transaction() {
             let (mut models, mut files) = (0, 0);
             for rec in batch.iter() {
@@ -931,17 +1081,65 @@ struct GroupedModel {
     fingerprint: i64,
 }
 
+/// What a walk couldn't read. Empty when nothing it came across failed to read.
+#[derive(Debug, Default)]
+struct WalkReport {
+    /// Paths below the root that the walk had the name of and then couldn't read: a folder
+    /// whose listing failed, or an entry whose details couldn't be read. One that is gone
+    /// by then is here too, because a drive that drops out looks the same. A path can
+    /// appear twice.
+    unreadable: Vec<PathBuf>,
+    /// Failures that no such path stands for: the root itself, a listing that broke off
+    /// without naming an entry, the time of a folder that holds files.
+    errors: Vec<WalkError>,
+}
+
+#[derive(Debug, PartialEq)]
+struct WalkError {
+    path: Option<PathBuf>,
+    kind: std::io::ErrorKind,
+}
+
+impl WalkReport {
+    /// Record a failure to read `path` while walking `root`. Below the root every kind
+    /// counts, "not found" included: the walk had the path's name, so only a comparison
+    /// with what is indexed can tell whether anything is missing.
+    fn note(&mut self, root: &Path, path: Option<&Path>, kind: std::io::ErrorKind) {
+        match path {
+            Some(path) if path != root => self.unreadable.push(path.to_path_buf()),
+            _ => self.errors.push(WalkError { path: path.map(Path::to_path_buf), kind }),
+        }
+    }
+}
+
+fn walk_error_kind(error: &jwalk::Error) -> std::io::ErrorKind {
+    error.io_error().map_or(std::io::ErrorKind::Other, |e| e.kind())
+}
+
+/// The time of a folder that holds files, as the walk reads it.
+fn walked_mtime(dir: &Path) -> std::io::Result<i64> {
+    #[cfg(test)]
+    if tests::untimed(dir) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    try_mtime_secs(dir)
+}
+
 /// PARALLEL tree collector: walk `root`, emitting (dir, loose-files, dir-mtime) for
 /// every directory that holds at least one file. Used by the two-phase grouping
 /// scan (collect the whole tree → group into models), so a model whose printables
 /// live in nested subfolders is recognized as ONE model rather than fragmenting.
+/// Whatever fails to read, something gone since it was listed included, is left out of the
+/// walk, or given a time of zero, and reported.
 fn collect_tree(
     root: &Path,
     cancel: Arc<AtomicBool>,
     threads: usize,
     on_dir: Arc<dyn Fn(PathBuf, Vec<ScannedFile>, i64) + Send + Sync>,
-) {
+) -> WalkReport {
     let cancel_cl = cancel.clone();
+    let report = Arc::new(Mutex::new(WalkReport::default()));
+    let (report_cl, root_cl) = (report.clone(), root.to_path_buf());
     let walk = jwalk::WalkDir::new(root)
         .skip_hidden(true)
         .parallelism(jwalk::Parallelism::RayonNewPool(threads.max(1)))
@@ -956,9 +1154,14 @@ fn collect_tree(
                 if name.starts_with('.') {
                     continue;
                 }
+                #[cfg(test)]
+                tests::before_details(&dirent.path());
                 let md = match dirent.metadata() {
                     Ok(m) => m,
-                    Err(_) => continue,
+                    Err(e) => {
+                        report_cl.lock().unwrap().note(&root_cl, Some(&dirent.path()), walk_error_kind(&e));
+                        continue;
+                    }
                 };
                 if !md.is_file() {
                     continue;
@@ -971,14 +1174,81 @@ fn collect_tree(
                 });
             }
             if !files.is_empty() {
-                on_dir(dir_path.to_path_buf(), files, mtime_secs(dir_path));
+                let mtime = walked_mtime(dir_path).unwrap_or_else(|e| {
+                    let error = WalkError { path: Some(dir_path.to_path_buf()), kind: e.kind() };
+                    report_cl.lock().unwrap().errors.push(error);
+                    0
+                });
+                on_dir(dir_path.to_path_buf(), files, mtime);
             }
+            #[cfg(test)]
+            tests::after_listing(dir_path);
         });
-    for _ in walk {
+    for item in walk {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
+        match item {
+            Ok(entry) => {
+                if let Some(e) = &entry.read_children_error {
+                    report.lock().unwrap().note(root, Some(&entry.path()), walk_error_kind(e));
+                } else if entry.depth == 0 && entry.read_children_path.is_none() {
+                    // The root is not a folder.
+                    report.lock().unwrap().note(root, Some(root), std::io::ErrorKind::Other);
+                }
+            }
+            Err(e) => report.lock().unwrap().note(root, e.path(), walk_error_kind(&e)),
+        }
     }
+    let report = std::mem::take(&mut *report.lock().unwrap());
+    report
+}
+
+/// What a model is identified by: the folder it is listed from and, for a file model of a
+/// split folder, the exact stem its files share. A scan's seen/skip check and the stored
+/// record both take the id from here.
+#[derive(Clone, Copy)]
+struct ModelKey<'a> {
+    dir: &'a Path,
+    stem: Option<&'a str>,
+}
+
+impl ModelKey<'_> {
+    fn id(&self) -> String {
+        let folder = self.dir.to_string_lossy();
+        match self.stem {
+            None => format!("m{:x}", fnv1a(&folder)),
+            // A NUL can't be part of a path, so no folder's id comes from the same input.
+            Some(stem) => format!("f{:x}", fnv1a(&format!("{folder}\0{stem}"))),
+        }
+    }
+}
+
+/// A grouped model and, when it is a file model, its stem.
+struct SplitModel {
+    model: GroupedModel,
+    stem: Option<String>,
+}
+
+impl SplitModel {
+    fn key(&self) -> ModelKey<'_> {
+        ModelKey { dir: &self.model.dir, stem: self.stem.as_deref() }
+    }
+}
+
+impl From<GroupedModel> for SplitModel {
+    fn from(model: GroupedModel) -> Self {
+        SplitModel { model, stem: None }
+    }
+}
+
+/// How a split choice names a folder: its components below the library root joined by
+/// `/`, so `""` is the root itself. `None` for a folder outside the root or with a name
+/// that isn't UTF-8.
+fn choice_key(library_root: &Path, dir: &Path) -> Option<String> {
+    let rel = dir.strip_prefix(library_root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    parts.map(|p| p.join("/"))
 }
 
 /// Group collected directories into models. A directory is a **model root** when it
@@ -987,12 +1257,22 @@ fn collect_tree(
 /// their own right. Every directory's files are attributed to its nearest
 /// ancestor-or-self model root, so a model absorbs its whole subtree (nested STL
 /// folders → parts, any image → preview). Models with no printable are dropped.
-fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) -> Vec<GroupedModel> {
+///
+/// A folder named in `choices` is never a model root, so its subfolders group by the
+/// same rule and its own loose files become one file model per stem. Below another
+/// model root the choice has no effect: that model keeps everything.
+fn group_split(
+    library_root: &Path,
+    dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>,
+    choices: &HashSet<String>,
+) -> Vec<SplitModel> {
+    let root = library_root;
+    let chosen = |dir: &Path| !choices.is_empty() && choice_key(root, dir).is_some_and(|k| choices.contains(&k));
     // A "candidate" directly holds loose media: a model file (printable or .blend)
     // or an image.
     let candidates: HashSet<PathBuf> = dirs
         .iter()
-        .filter(|(_, (files, _))| files.iter().any(|f| is_model_file(&f.ext) || is_image(&f.ext)))
+        .filter(|(p, (files, _))| files.iter().any(|f| is_model_file(&f.ext) || is_image(&f.ext)) && !chosen(p))
         .map(|(p, _)| p.clone())
         .collect();
     // A model root is the SHALLOWEST candidate in its chain — a candidate with no
@@ -1033,6 +1313,7 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
     };
 
     let mut acc: BTreeMap<PathBuf, (Vec<ScannedFile>, i64)> = BTreeMap::new();
+    let mut loose: Vec<SplitModel> = Vec::new();
     for (dirp, (files, mt)) in dirs {
         if let Some(mr) = nearest_root(dirp) {
             let e = acc.entry(mr).or_insert_with(|| (Vec::new(), 0));
@@ -1040,13 +1321,41 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
             if *mt > e.1 {
                 e.1 = *mt;
             }
+        } else if chosen(dirp) {
+            loose.extend(file_models(dirp, files, *mt));
         }
     }
 
-    acc.into_iter()
+    let mut models: Vec<SplitModel> = acc
+        .into_iter()
         .filter(|(_, (files, _))| files.iter().any(|f| is_model_file(&f.ext)))
-        .map(|(dir, (files, fingerprint))| GroupedModel { dir, files, fingerprint })
-        .collect()
+        .map(|(dir, (files, fingerprint))| GroupedModel { dir, files, fingerprint }.into())
+        .collect();
+    models.append(&mut loose);
+    models
+}
+
+/// One model per exact stem among a split folder's own files, for each stem that has a
+/// model file. `Hook.stl`, `Hook.3mf` and `Hook.jpg` are one model; other files are not
+/// listed. The folder's modification time is each model's date and fingerprint.
+fn file_models(dir: &Path, files: &[ScannedFile], mtime: i64) -> impl Iterator<Item = SplitModel> {
+    let dir = dir.to_path_buf();
+    let mut by_stem: BTreeMap<String, Vec<ScannedFile>> = BTreeMap::new();
+    for file in files {
+        by_stem.entry(stem_of(&file.name)).or_default().push(file.clone());
+    }
+    by_stem
+        .into_iter()
+        .filter(|(_, files)| files.iter().any(|f| is_model_file(&f.ext)))
+        .map(move |(stem, files)| SplitModel {
+            model: GroupedModel { dir: dir.clone(), files, fingerprint: mtime },
+            stem: Some(stem),
+        })
+}
+
+/// Grouping with nothing split.
+fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) -> Vec<GroupedModel> {
+    group_split(root, dirs, &HashSet::new()).into_iter().map(|m| m.model).collect()
 }
 
 /// Deletion reconcile used by `do_scan`: remove every `models` row of this library
@@ -1119,7 +1428,7 @@ struct Phase3Result {
 
 /// Compute outside the DB lock and persist complete rows in short batches.
 fn index_grouped_models(
-    db: &Mutex<Connection>, lib_id: &str, root: &Path, models: Vec<GroupedModel>,
+    db: &Mutex<Connection>, lib_id: &str, root: &Path, models: Vec<impl Into<SplitModel>>,
     existing: &HashMap<String, i64>, cancel: &AtomicBool, mut progress: impl FnMut(u32),
 ) -> Phase3Result {
     let mut seen = HashSet::new();
@@ -1131,18 +1440,20 @@ fn index_grouped_models(
         if cancel.load(Ordering::SeqCst) {
             return Phase3Result { seen, changed, written: counters.get().0, cancelled: true };
         }
-        let id = format!("m{:x}", fnv1a(&gm.dir.to_string_lossy()));
+        let SplitModel { model: GroupedModel { dir, files, fingerprint }, stem } = gm.into();
+        let key = ModelKey { dir: &dir, stem: stem.as_deref() };
+        let id = key.id();
         seen.insert(id.clone());
-        if existing.get(&id) == Some(&gm.fingerprint) {
+        if existing.get(&id) == Some(&fingerprint) {
             continue;
         }
         changed += 1;
-        batch.push(compute_record(root, &gm.dir, gm.fingerprint, gm.files));
+        batch.push(compute_keyed_record(root, key, fingerprint, files));
         if batch.len() >= SCAN_BATCH {
             if cancel.load(Ordering::SeqCst) {
                 return Phase3Result { seen, changed, written: counters.get().0, cancelled: true };
             }
-            flush_batch(db, lib_id, &mut batch, &counters);
+            flush_batch(db, lib_id, &mut batch, &counters, cancel);
             if changed - last_reload >= 80 {
                 last_reload = changed;
                 progress(seen.len() as u32);
@@ -1152,15 +1463,15 @@ fn index_grouped_models(
     if cancel.load(Ordering::SeqCst) {
         return Phase3Result { seen, changed, written: counters.get().0, cancelled: true };
     }
-    flush_batch(db, lib_id, &mut batch, &counters);
+    flush_batch(db, lib_id, &mut batch, &counters, cancel);
     Phase3Result { seen, changed, written: counters.get().0, cancelled: false }
 }
 
 /// Finish cancellation with current library totals and refresh the UI afterwards.
-fn finish_cancelled_scan(app: &tauri::AppHandle, db: &Mutex<Connection>, lib_id: &str, changed: u32) {
+fn finish_cancelled_scan(events: &dyn Fn(ScanEvent), db: &Mutex<Connection>, lib_id: &str, changed: u32) {
     let counts = db.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, 0));
-    emit_progress(app, lib_id, counts.0, counts.1, true, true, "done", changed);
-    let _ = app.emit("dataset-changed", ());
+    emit_progress(events, lib_id, counts.0, counts.1, true, true, "done", changed);
+    events(ScanEvent::DatasetChanged);
 }
 
 fn rebuild_written_fts(db: &Mutex<Connection>, written: u32) {
@@ -1179,6 +1490,7 @@ fn rebuild_written_fts(db: &Mutex<Connection>, written: u32) {
 /// removed. Cancellable; surfaces read errors (permission) as an 'error' status.
 pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<AtomicBool>, force: bool) {
     let db = app.state::<Db>();
+    let events = app_events(app);
 
     // Up-front readability probe → clean 'error' status on permission failure
     // (vs. a folder that's simply readable but has no printable files = idle).
@@ -1190,52 +1502,55 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
         }
     }
     if cancel.load(Ordering::SeqCst) {
-        finish_cancelled_scan(app, &db.0, lib_id, 0);
+        finish_cancelled_scan(&events, &db.0, lib_id, 0);
         return;
     }
-    emit_progress(app, lib_id, 0, 0, false, false, "scanning", 0);
+    emit_progress(&events, lib_id, 0, 0, false, false, "scanning", 0);
 
     if !root_ok {
-        if let Ok(conn) = db.0.lock() {
-            if !cancel.load(Ordering::SeqCst) {
-                let _ = conn.execute("UPDATE libraries SET status='error', last='just now' WHERE id=?1", params![lib_id]);
-            }
-        }
-        if cancel.load(Ordering::SeqCst) {
-            finish_cancelled_scan(app, &db.0, lib_id, 0);
-            return;
-        }
-        eprintln!("[scan] {lib_id}: cannot read {} (permission?)", root.display());
-        let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, 0));
-        emit_progress(app, lib_id, counts.0, counts.1, true, false, "done", 0);
-        let _ = app.emit("dataset-changed", ());
+        let reason = format!("cannot read {} (permission?)", root.display());
+        fail_scan(&db.0, lib_id, &cancel, &events, &reason);
         return;
     }
 
-    // Force a one-time full rebuild when the scan/grouping logic changes (the
-    // incremental mtime fingerprint can't detect that grouping itself changed, so
-    // an upgraded install would otherwise keep stale rows). Per-library marker.
-    let ver_key = format!("scan_version:{lib_id}");
-    let stored_ver: i64 = db.0.lock().ok()
-        .and_then(|c| c.query_row("SELECT value FROM settings WHERE key=?1", params![ver_key], |r| r.get::<_, String>(0)).ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let force = force || stored_ver != SCAN_VERSION;
+    let Some(Indexed { total, files: file_total, changed }) = scan_tree(&db.0, lib_id, root, force, &cancel, &events) else {
+        return;
+    };
 
-    // Load existing fingerprints (model id → dir mtime) for incremental diffing.
-    // A forced rescan starts from an empty map so every directory is reprocessed.
-    let mut existing_map: HashMap<String, i64> = HashMap::new();
-    if !force {
-        if let Ok(conn) = db.0.lock() {
-            if let Ok(mut st) = conn.prepare("SELECT id, dir_mtime FROM models WHERE library_id=?1") {
-                if let Ok(rows) = st.query_map(params![lib_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-                    for row in rows.flatten() { existing_map.insert(row.0, row.1); }
-                }
-            }
-        }
+    // Build the LOCAL downscaled-image cache last — the library is already
+    // browsable, and folder-image thumbnails now fill in without the grid ever
+    // streaming full-resolution originals off a (slow) network share. The progress
+    // indicator stays up (phase "previews") until this finishes.
+    let thumbs_on = db.0.lock().ok()
+        .and_then(|c| c.query_row("SELECT thumbs FROM libraries WHERE id=?1", params![lib_id], |r| r.get::<_, i64>(0)).ok())
+        .unwrap_or(1) != 0;
+    if cancel.load(Ordering::SeqCst) {
+        finish_cancelled_scan(&events, &db.0, lib_id, changed);
+        return;
     }
-    let existing = Arc::new(existing_map);
+    if thumbs_on {
+        emit_progress(&events, lib_id, total, 0, false, false, "previews", 0);
+        build_library_thumbs(&db.0, lib_id, root, &cancel, &thumb_root_reachable, &app_thumbs(app), &events);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        finish_cancelled_scan(&events, &db.0, lib_id, changed);
+        return;
+    }
+    // Final tick → clears the indicator + fires the completion toast.
+    let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((total, file_total));
+    emit_progress(&events, lib_id, counts.0, counts.1, true, false, "done", changed);
+}
 
+/// Walk a library that can be listed and bring its index up to date. `None` means the scan
+/// ended early and has reported it.
+fn scan_tree(
+    db: &Mutex<Connection>,
+    lib_id: &str,
+    root: &Path,
+    force: bool,
+    cancel: &Arc<AtomicBool>,
+    events: &dyn Fn(ScanEvent),
+) -> Option<Indexed> {
     // ── Phase 1: collect the whole tree (parallel walk, no DB lock) ──
     let (tx, rx) = crossbeam_channel::unbounded::<(PathBuf, Vec<ScannedFile>, i64)>();
     let root_buf = root.to_path_buf();
@@ -1255,41 +1570,132 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
         file_total += files.len() as u32;
         dirs.insert(p, (files, mt));
         if dirs.len() % 64 == 0 {
-            emit_progress(app, lib_id, 0, file_total, false, false, "scanning", 0);
+            emit_progress(events, lib_id, 0, file_total, false, false, "scanning", 0);
         }
     }
     let _ = walker.join();
 
     if cancel.load(Ordering::SeqCst) {
-        finish_cancelled_scan(app, &db.0, lib_id, 0);
-        return;
+        finish_cancelled_scan(events, db, lib_id, 0);
+        return None;
     }
 
+    scan_index(db, lib_id, root, &dirs, force, cancel, events)
+}
+
+/// End a scan that can't go on: 'error' status and the totals already indexed. The
+/// index is not written and nothing is pruned.
+fn fail_scan(db: &Mutex<Connection>, lib_id: &str, cancel: &AtomicBool, events: &dyn Fn(ScanEvent), reason: &str) {
+    if let Ok(conn) = db.lock() {
+        if !cancel.load(Ordering::SeqCst) {
+            let _ = conn.execute("UPDATE libraries SET status='error', last='just now' WHERE id=?1", params![lib_id]);
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        finish_cancelled_scan(events, db, lib_id, 0);
+        return;
+    }
+    eprintln!("[scan] {lib_id}: {reason}");
+    let counts = db.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((0, 0));
+    emit_progress(events, lib_id, counts.0, counts.1, true, false, "done", 0);
+    events(ScanEvent::DatasetChanged);
+}
+
+/// What a finished index pass leaves for the rest of the scan.
+struct Indexed {
+    total: u32,
+    /// Files the walk found.
+    files: u32,
+    changed: u32,
+}
+
+/// The folders the user split in one library.
+fn read_choices(conn: &Connection, lib_id: &str) -> rusqlite::Result<HashSet<String>> {
+    conn.prepare("SELECT rel_path FROM split_folders WHERE library_id=?1")?
+        .query_map(params![lib_id], |r| r.get(0))?
+        .collect()
+}
+
+/// What an index pass takes from the database: the choices and, unless everything is to
+/// be rewritten, the stored fingerprints (model id → folder mtime). Read in one lock hold,
+/// so that both describe the same index.
+fn scan_snapshot(db: &Mutex<Connection>, lib_id: &str, force: bool) -> rusqlite::Result<(HashSet<String>, HashMap<String, i64>)> {
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let choices = read_choices(&conn, lib_id)?;
+
+    // Force a one-time full rebuild when the scan/grouping logic changes (the
+    // incremental mtime fingerprint can't detect that grouping itself changed, so
+    // an upgraded install would otherwise keep stale rows). Per-library marker.
+    let ver_key = format!("scan_version:{lib_id}");
+    let stored_ver: i64 = conn
+        .query_row("SELECT value FROM settings WHERE key=?1", params![ver_key], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let force = force || stored_ver != SCAN_VERSION;
+
+    // Load existing fingerprints (model id → dir mtime) for incremental diffing.
+    // A forced rescan starts from an empty map so every directory is reprocessed.
+    let mut existing: HashMap<String, i64> = HashMap::new();
+    if !force {
+        if let Ok(mut st) = conn.prepare("SELECT id, dir_mtime FROM models WHERE library_id=?1") {
+            if let Ok(rows) = st.query_map(params![lib_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() { existing.insert(row.0, row.1); }
+            }
+        }
+    }
+    Ok((choices, existing))
+}
+
+/// Everything a scan does with a walked tree: group it, write what changed, prune what
+/// vanished and record the result. `None` means the pass ended early and has reported it.
+fn scan_index(
+    db: &Mutex<Connection>,
+    lib_id: &str,
+    root: &Path,
+    dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>,
+    force: bool,
+    cancel: &AtomicBool,
+    events: &dyn Fn(ScanEvent),
+) -> Option<Indexed> {
+    let file_total: u32 = dirs.values().map(|(files, _)| files.len() as u32).sum();
+
+    // The job is already registered, so no edit can begin; one that was replaced has
+    // either committed, and is read here, or will never commit.
+    let (choices, existing) = match scan_snapshot(db, lib_id, force) {
+        Ok(snapshot) => snapshot,
+        // Grouping without the choices would undo them, so this ends like an unreadable folder.
+        Err(e) => {
+            fail_scan(db, lib_id, cancel, events, &format!("couldn't read split folders: {e}"));
+            return None;
+        }
+    };
+
     // ── Phase 2: group directories into models (a model absorbs its subtree) ──
-    let models = group_models(root, &dirs);
+    let models = group_split(root, dirs, &choices);
 
     // ── Phase 3: incremental upsert (skip models whose subtree is unchanged) ──
-    let phase = index_grouped_models(&db.0, lib_id, root, models, &existing, &cancel, |seen| {
-        emit_progress(app, lib_id, seen, file_total, false, false, "scanning", 0);
-        let _ = app.emit("dataset-changed", ());
+    let phase = index_grouped_models(db, lib_id, root, models, &existing, cancel, |seen| {
+        emit_progress(events, lib_id, seen, file_total, false, false, "scanning", 0);
+        events(ScanEvent::DatasetChanged);
     });
     // Do not prune against a partial list, even if cancellation arrived just
     // after the final batch. Completed batches remain available and searchable.
     if phase.cancelled || cancel.load(Ordering::SeqCst) {
-        rebuild_written_fts(&db.0, phase.written);
-        finish_cancelled_scan(app, &db.0, lib_id, phase.written);
-        return;
+        rebuild_written_fts(db, phase.written);
+        finish_cancelled_scan(events, db, lib_id, phase.written);
+        return None;
     }
     let seen = phase.seen;
     let changed = phase.changed;
 
     // Reconcile deletions: any DB model for this library not seen on disk is gone.
-    let removed = match reconcile_scan(&db.0, lib_id, &seen, &cancel) {
+    let removed = match reconcile_scan(db, lib_id, &seen, cancel) {
         Ok(Some(n)) => n,
         Ok(None) => {
-            rebuild_written_fts(&db.0, phase.written);
-            finish_cancelled_scan(app, &db.0, lib_id, phase.written);
-            return;
+            rebuild_written_fts(db, phase.written);
+            finish_cancelled_scan(events, db, lib_id, phase.written);
+            return None;
         }
         Err(e) => {
             eprintln!("[scan] {lib_id}: couldn't remove vanished models: {e}");
@@ -1298,43 +1704,21 @@ pub fn do_scan(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: Arc<At
     };
 
     // Rebuild the Quick Find FTS index from the freshly-updated base tables.
-    if let Ok(conn) = db.0.lock() {
+    if let Ok(conn) = db.lock() {
         let _ = rebuild_fts_atomic(&conn);
     }
 
     let total = seen.len() as u32;
-    let watch_on = db.0.lock().ok()
+    let watch_on = db.lock().ok()
         .and_then(|c| c.query_row("SELECT watch FROM libraries WHERE id=?1", params![lib_id], |r| r.get::<_, i64>(0)).ok())
         .unwrap_or(0) != 0;
-    if !finish_scan_index(&db.0, lib_id, watch_on, &cancel) {
-        finish_cancelled_scan(app, &db.0, lib_id, phase.written);
-        return;
+    if !finish_scan_index(db, lib_id, watch_on, cancel) {
+        finish_cancelled_scan(events, db, lib_id, phase.written);
+        return None;
     }
     eprintln!("[scan] {lib_id}: {total} models ({changed} new/changed, {removed} removed)");
-    let _ = app.emit("dataset-changed", ());
-
-    // Build the LOCAL downscaled-image cache last — the library is already
-    // browsable, and folder-image thumbnails now fill in without the grid ever
-    // streaming full-resolution originals off a (slow) network share. The progress
-    // indicator stays up (phase "previews") until this finishes.
-    let thumbs_on = db.0.lock().ok()
-        .and_then(|c| c.query_row("SELECT thumbs FROM libraries WHERE id=?1", params![lib_id], |r| r.get::<_, i64>(0)).ok())
-        .unwrap_or(1) != 0;
-    if cancel.load(Ordering::SeqCst) {
-        finish_cancelled_scan(app, &db.0, lib_id, changed);
-        return;
-    }
-    if thumbs_on {
-        emit_progress(app, lib_id, total, 0, false, false, "previews", 0);
-        build_library_thumbs(app, lib_id, root, &cancel);
-    }
-    if cancel.load(Ordering::SeqCst) {
-        finish_cancelled_scan(app, &db.0, lib_id, changed);
-        return;
-    }
-    // Final tick → clears the indicator + fires the completion toast.
-    let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, lib_id).ok()).unwrap_or((total, file_total));
-    emit_progress(app, lib_id, counts.0, counts.1, true, false, "done", changed);
+    events(ScanEvent::DatasetChanged);
+    Some(Indexed { total, files: file_total, changed })
 }
 
 fn pending_key(lib_id: &str) -> String { format!("thumbs_pending:{lib_id}") }
@@ -1346,10 +1730,10 @@ fn set_thumbs_pending(conn: &Connection, lib_id: &str) -> rusqlite::Result<()> {
 
 // A changed path is protected; a same-path rebuild can still be cleared.
 // Clearing it sets the pending marker so it can be rebuilt again.
-fn clear_checked_thumbs(db: &Mutex<Connection>, lib_id: &str, lost: &[(String, String)]) -> u32 {
+fn clear_checked_thumbs(db: &Mutex<Connection>, lib_id: &str, lost: &[(String, String)], cancel: &AtomicBool) -> u32 {
     if lost.is_empty() { return 0; }
     let result = (|| -> rusqlite::Result<u32> {
-        let mut conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let Some(mut conn) = lock_for_write(db, cancel, Publish::LostThumbs) else { return Ok(0) };
         let tx = conn.transaction()?;
         let mut cleared = 0;
         for (id, path) in lost {
@@ -1362,7 +1746,7 @@ fn clear_checked_thumbs(db: &Mutex<Connection>, lib_id: &str, lost: &[(String, S
     result.unwrap_or_else(|e| { eprintln!("[thumbs] {lib_id}: cannot clear lost previews: {e}"); 0 })
 }
 
-fn clear_lost_thumbs(db: &Mutex<Connection>, lib_id: &str) -> u32 {
+fn clear_lost_thumbs(db: &Mutex<Connection>, lib_id: &str, cancel: &AtomicBool) -> u32 {
     let rows: Vec<(String, String)> = match db.lock() {
         Ok(conn) => conn.prepare("SELECT id, thumb FROM models WHERE library_id=?1 AND thumb IS NOT NULL AND thumb<>''")
             .and_then(|mut st| st.query_map(params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
@@ -1370,7 +1754,7 @@ fn clear_lost_thumbs(db: &Mutex<Connection>, lib_id: &str) -> u32 {
         Err(_) => return 0,
     };
     let lost: Vec<_> = rows.into_iter().filter(|(_, path)| matches!(Path::new(path).try_exists(), Ok(false))).collect();
-    clear_checked_thumbs(db, lib_id, &lost)
+    clear_checked_thumbs(db, lib_id, &lost, cancel)
 }
 
 fn thumb_root_reachable(root: &Path) -> bool {
@@ -1381,48 +1765,93 @@ fn should_repair_thumbs(pending: bool, cancelled: bool, reachable: impl FnOnce()
     pending && !cancelled && reachable()
 }
 
-fn finish_thumbs_pending(db: &Mutex<Connection>, lib_id: &str, cancelled: bool, reachable: bool, saved: bool) {
-    if !cancelled && reachable && saved {
-        if let Ok(conn) = db.lock() {
+fn finish_thumbs_pending(db: &Mutex<Connection>, lib_id: &str, cancel: &AtomicBool, reachable: bool, saved: bool) {
+    if reachable && saved {
+        if let Some(conn) = lock_for_write(db, cancel, Publish::PendingDone) {
             let _ = conn.execute("DELETE FROM settings WHERE key=?1", params![pending_key(lib_id)]);
         }
     }
 }
 
-fn build_library_thumbs(app: &tauri::AppHandle, lib_id: &str, root: &Path, cancel: &Arc<AtomicBool>) {
-    let db = app.state::<Db>();
-    if let Ok(conn) = db.0.lock() { let _ = set_thumbs_pending(&conn, lib_id); }
-    if clear_lost_thumbs(&db.0, lib_id) > 0 { let _ = app.emit("dataset-changed", ()); }
-    let saved = generate_image_thumbs(app, lib_id, cancel);
-    let reachable = thumb_root_reachable(root);
-    finish_thumbs_pending(&db.0, lib_id, cancel.load(Ordering::SeqCst), reachable, saved);
+/// Fills the picture cache for one library; returns whether every picture was saved.
+type RenderThumbs<'a> = &'a dyn Fn(&Mutex<Connection>, &str, &AtomicBool, &dyn Fn(ScanEvent)) -> bool;
+
+/// The app's picture renderer, writing into its cache directory.
+fn app_thumbs(app: &tauri::AppHandle) -> impl Fn(&Mutex<Connection>, &str, &AtomicBool, &dyn Fn(ScanEvent)) -> bool + '_ {
+    move |db, lib_id, cancel, events| match app.path().app_cache_dir() {
+        Ok(cache) => generate_image_thumbs(db, &cache.join("thumbs"), lib_id, cancel, events),
+        Err(_) => false,
+    }
+}
+
+fn build_library_thumbs(
+    db: &Mutex<Connection>,
+    lib_id: &str,
+    root: &Path,
+    cancel: &AtomicBool,
+    reach: &dyn Fn(&Path) -> bool,
+    render: RenderThumbs,
+    events: &dyn Fn(ScanEvent),
+) {
+    if let Some(conn) = lock_for_write(db, cancel, Publish::Pending) { let _ = set_thumbs_pending(&conn, lib_id); }
+    if clear_lost_thumbs(db, lib_id, cancel) > 0 { events(ScanEvent::DatasetChanged); }
+    let saved = render(db, lib_id, cancel, events);
+    let reachable = reach(root);
+    finish_thumbs_pending(db, lib_id, cancel, reachable, saved);
 }
 
 /// Repair lost cached previews in the background, without scanning the library.
 pub fn repair_thumbnails_at_startup(app: &tauri::AppHandle) {
     let db = app.state::<Db>();
-    let libraries: Vec<(String, String, u32, u32)> = match db.0.lock() {
-        Ok(conn) => conn.prepare("SELECT l.id, l.path, (SELECT COUNT(*) FROM models m WHERE m.library_id=l.id), (SELECT COALESCE(SUM(m.file_count),0) FROM models m WHERE m.library_id=l.id) FROM libraries l WHERE l.thumbs=1")
-            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
+    let flags = app.state::<ScanFlags>();
+    let libraries: Vec<String> = match db.0.lock() {
+        Ok(conn) => conn.prepare("SELECT id FROM libraries WHERE thumbs=1")
+            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
             .unwrap_or_default(),
         Err(_) => return,
     };
-    for (id, path, total, file_total) in libraries {
-        let flags = app.state::<ScanFlags>();
-        let Some(cancel) = flags.try_claim(&id) else { continue; };
-        if clear_lost_thumbs(&db.0, &id) > 0 { let _ = app.emit("dataset-changed", ()); }
-        let pending = db.0.lock().ok().and_then(|conn| conn.query_row(
-            "SELECT 1 FROM settings WHERE key=?1", params![pending_key(&id)], |r| r.get::<_, i64>(0),
-        ).optional().ok()).flatten().is_some();
-        let root = Path::new(&path);
-        if should_repair_thumbs(pending, cancel.load(Ordering::SeqCst), || thumb_root_reachable(root)) {
-            emit_progress(app, &id, total, 0, false, false, "previews", 0);
-            build_library_thumbs(app, &id, root, &cancel);
-            let counts = db.0.lock().ok().and_then(|conn| library_totals(&conn, &id).ok()).unwrap_or((total, file_total));
-            emit_progress(app, &id, counts.0, counts.1, true, cancel.load(Ordering::SeqCst), "done", 0);
-            let _ = app.emit("dataset-changed", ());
-        }
-        flags.release(&id, &cancel);
+    for id in libraries {
+        repair_library(&db.0, &id, &flags, &thumb_root_reachable, &app_thumbs(app), &app_events(app));
+    }
+}
+
+/// Bring one library's cached pictures up to date, if it is idle. Says nothing when
+/// there is nothing to repair.
+fn repair_library(
+    db: &Mutex<Connection>,
+    id: &str,
+    flags: &ScanFlags,
+    reach: &dyn Fn(&Path) -> bool,
+    render: RenderThumbs,
+    events: &dyn Fn(ScanEvent),
+) {
+    let Some(claim) = flags.try_claim(id) else { return };
+    let claim = Release { flags, id, flag: claim };
+    let cancel = &*claim.flag;
+    // An edit that takes over closes this repair's indicator, so no progress may follow.
+    let events = &|event: ScanEvent| match event {
+        ScanEvent::Progress(_) => flags.while_current(id, &claim.flag, || events(event)),
+        ScanEvent::DatasetChanged => events(event),
+    };
+    let library: Option<(String, u32, u32)> = db.lock().ok().and_then(|conn| conn.query_row(
+        "SELECT l.path, (SELECT COUNT(*) FROM models m WHERE m.library_id=l.id), (SELECT COALESCE(SUM(m.file_count),0) FROM models m WHERE m.library_id=l.id) FROM libraries l WHERE l.id=?1 AND l.thumbs=1",
+        params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).ok());
+    let Some((path, total, file_total)) = library else { return };
+    if clear_lost_thumbs(db, id, cancel) > 0 { events(ScanEvent::DatasetChanged); }
+    let pending = db.lock().ok().and_then(|conn| conn.query_row(
+        "SELECT 1 FROM settings WHERE key=?1", params![pending_key(id)], |r| r.get::<_, i64>(0),
+    ).optional().ok()).flatten().is_some();
+    let root = Path::new(&path);
+    if should_repair_thumbs(pending, cancel.load(Ordering::SeqCst), || reach(root)) {
+        let mut indicator = CloseOnUnwind { events, id, totals: (total, file_total), open: false };
+        emit_progress(events, id, total, 0, false, false, "previews", 0);
+        indicator.open = true;
+        build_library_thumbs(db, id, root, cancel, reach, render, events);
+        let counts = db.lock().ok().and_then(|conn| library_totals(&conn, id).ok()).unwrap_or((total, file_total));
+        indicator.open = false;
+        emit_progress(events, id, counts.0, counts.1, true, cancel.load(Ordering::SeqCst), "done", 0);
+        events(ScanEvent::DatasetChanged);
     }
 }
 
@@ -1431,18 +1860,12 @@ pub fn repair_thumbnails_at_startup(app: &tauri::AppHandle) {
 /// Only touches new/changed models (those with a `preview` but no cached `thumb`);
 /// reads each source once, resizes to ≤512px, writes JPEG, points `thumb` at it.
 /// Runs in the scan's background thread — gentle, cancellable, and incremental.
-fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<AtomicBool>) -> bool {
-    use tauri::Manager;
-    let db = app.state::<Db>();
-    let dir = match app.path().app_cache_dir() {
-        Ok(d) => d.join("thumbs"),
-        Err(_) => return false,
-    };
-    if std::fs::create_dir_all(&dir).is_err() {
+fn generate_image_thumbs(db: &Mutex<Connection>, dir: &Path, lib_id: &str, cancel: &AtomicBool, events: &dyn Fn(ScanEvent)) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
     let mut saved = true;
-    let todo: Vec<(String, String)> = match db.0.lock() {
+    let todo: Vec<(String, String)> = match db.lock() {
         Ok(conn) => match conn
             .prepare(
                 "SELECT id, preview FROM models
@@ -1466,30 +1889,30 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
         let out = dir.join(format!("{id}.jpg"));
         if let Ok(img) = image::open(Path::new(&src)) {
             if write_scaled(img, &out, 512).is_err() { saved = false; continue; }
-            match db.0.lock() {
-                Ok(conn) => if conn.execute(
-                    "UPDATE models SET thumb=?2 WHERE id=?1",
-                    params![id, out.to_string_lossy().to_string()],
+            match lock_for_write(db, cancel, Publish::ImageThumb) {
+                Some(conn) => if conn.execute(
+                    "UPDATE models SET thumb=?2 WHERE id=?1 AND library_id=?3",
+                    params![id, out.to_string_lossy().to_string(), lib_id],
                 ).is_err() { saved = false; },
-                Err(_) => saved = false,
+                None => saved = false,
             }
             done += 1;
             // Let the grid swap placeholders for real previews as they land, and
             // keep the indexing indicator's "Building previews… N" count moving.
             if done % 24 == 0 {
-                let _ = app.emit("dataset-changed", ());
-                emit_progress(app, lib_id, 0, done, false, false, "previews", 0);
+                events(ScanEvent::DatasetChanged);
+                emit_progress(events, lib_id, 0, done, false, false, "previews", 0);
             }
         }
     }
     if done > 0 {
-        let _ = app.emit("dataset-changed", ());
+        events(ScanEvent::DatasetChanged);
     }
 
     // Embedded-thumbnail pass: models still without a cached preview → pull an
     // embedded thumbnail from a .3mf (reliable) or .blend (best-effort) so 3mf/
     // blend-only models get a real preview without rendering any mesh.
-    let rows: Vec<(String, String, String)> = match db.0.lock() {
+    let rows: Vec<(String, String, String)> = match db.lock() {
         Ok(conn) => match conn
             .prepare(
                 "SELECT m.id, f.path, f.type FROM models m
@@ -1528,20 +1951,20 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
             let out = dir.join(format!("{id}.jpg"));
             if let Ok(img) = image::load_from_memory(&bytes) {
                 if write_scaled(img, &out, 512).is_err() { saved = false; continue; }
-                match db.0.lock() {
-                    Ok(conn) => if conn.execute("UPDATE models SET thumb=?2 WHERE id=?1", params![id, out.to_string_lossy().to_string()]).is_err() { saved = false; },
-                    Err(_) => saved = false,
+                match lock_for_write(db, cancel, Publish::EmbeddedThumb) {
+                    Some(conn) => if conn.execute("UPDATE models SET thumb=?2 WHERE id=?1 AND library_id=?3", params![id, out.to_string_lossy().to_string(), lib_id]).is_err() { saved = false; },
+                    None => saved = false,
                 }
                 emb += 1;
                 if emb % 24 == 0 {
-                    let _ = app.emit("dataset-changed", ());
-                    emit_progress(app, lib_id, 0, done + emb, false, false, "previews", 0);
+                    events(ScanEvent::DatasetChanged);
+                    emit_progress(events, lib_id, 0, done + emb, false, false, "previews", 0);
                 }
             }
         }
     }
     if emb > 0 {
-        let _ = app.emit("dataset-changed", ());
+        events(ScanEvent::DatasetChanged);
     }
 
     // STL-render pass: models still without a cached preview but with a workable
@@ -1549,7 +1972,7 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
     // bounded — see thumbgen). This replaces the webview fallback for STL, which
     // had to fetch() the whole mesh over the network share to render one; OBJ
     // still falls back to the webview.
-    let stl_candidates = match db.0.lock() {
+    let stl_candidates = match db.lock() {
         Ok(conn) => match stl_thumb_candidates(&conn, lib_id) { Ok(rows) => rows, Err(_) => return false },
         Err(_) => return false,
     };
@@ -1573,18 +1996,18 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
             }
             let out = dir.join(format!("{id}.jpg"));
             if img.save(&out).is_ok() {
-                match db.0.lock() {
-                    Ok(conn) => if conn.execute(
+                match lock_for_write(db, cancel, Publish::StlThumb) {
+                    Some(conn) => if conn.execute(
                         "UPDATE models SET thumb=?2, dim_w=?3, dim_d=?4, dim_h=?5
-                         WHERE id=?1 AND (thumb IS NULL OR thumb='')",
-                        params![id, out.to_string_lossy().to_string(), dims.w, dims.d, dims.h],
+                         WHERE id=?1 AND library_id=?6 AND (thumb IS NULL OR thumb='')",
+                        params![id, out.to_string_lossy().to_string(), dims.w, dims.d, dims.h, lib_id],
                     ).is_err() { saved = false; },
-                    Err(_) => saved = false,
+                    None => saved = false,
                 }
                 stl += 1;
                 if stl % 24 == 0 {
-                    let _ = app.emit("dataset-changed", ());
-                    emit_progress(app, lib_id, 0, done + emb + stl, false, false, "previews", 0);
+                    events(ScanEvent::DatasetChanged);
+                    emit_progress(events, lib_id, 0, done + emb + stl, false, false, "previews", 0);
                 }
             } else {
                 saved = false;
@@ -1592,7 +2015,7 @@ fn generate_image_thumbs(app: &tauri::AppHandle, lib_id: &str, cancel: &Arc<Atom
         }
     }
     if stl > 0 {
-        let _ = app.emit("dataset-changed", ());
+        events(ScanEvent::DatasetChanged);
     }
     eprintln!("[scan] {lib_id}: cached {done} folder-image + {emb} embedded + {stl} STL-rendered thumbnails");
     saved
@@ -1871,7 +2294,7 @@ fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
             thumb,   // raw cache path; frontend resolves to an asset URL
             preview, // raw folder-image path; frontend resolves to an asset URL
             dim_w, dim_d, dim_h,
-            file_types, parts_count, real: true, print_status,
+            file_types, parts_count, real: true, print_status, split_preview: None, split_of: None,
         });
     }
 
@@ -2003,7 +2426,493 @@ fn list_libs(conn: &Connection) -> rusqlite::Result<Vec<Library>> {
     rows.collect()
 }
 
+// ── splitting and regrouping folders ─────────────────────────────────────────
+// What a split or regroup tells the user when it can't be done. The window shows these
+// as they are.
+const FOLDER_UNREADABLE: &str = "Trove can't read this folder right now. Check that the drive is connected and that Trove can read the folder, then try again.";
+const INDEX_CHANGED: &str = "The index changed. Scan this library, then try again.";
+const TOO_FEW_MODELS: &str = "This folder no longer splits into more than one model.";
+const LISTED_ELSEWHERE: &str = "Another library already lists part of this folder, so Trove can't change it here.";
+const EDIT_STOPPED: &str = "Trove was busy with this library. Try again.";
+const UPDATE_FAILED: &str = "Trove couldn't update this folder.";
+
+/// The folder a key names under the library root, spelled as a walk of the root spells it:
+/// the root untouched for `""`, and one component pushed at a time below it.
+fn folder_path(root: &Path, rel: &str) -> Result<PathBuf, &'static str> {
+    let mut dir = root.to_path_buf();
+    if rel.is_empty() {
+        return Ok(dir);
+    }
+    for name in rel.split('/') {
+        let mut parts = Path::new(name).components();
+        // Exactly one plain name: nothing that climbs, restarts or says nothing.
+        let plain = matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none();
+        if !plain {
+            return Err(INDEX_CHANGED);
+        }
+        // Stands for bytes that could not be decoded, so the real name is not known.
+        if name.contains('\u{FFFD}') {
+            return Err(UPDATE_FAILED);
+        }
+        dir.push(name);
+    }
+    Ok(dir)
+}
+
+/// The details of `path`, of a link itself unless `follow`.
+fn folder_stat(path: &Path, follow: bool) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    if tests::unstatable(path) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }
+}
+
+/// Whether the folder is there to be read: `false` only when the filesystem says it is not
+/// found. The library root may be a link. Nothing below it is followed, as a scan follows
+/// nothing there.
+fn folder_is_there(root: &Path, dir: &Path) -> Result<bool, &'static str> {
+    let below = dir.strip_prefix(root).map_err(|_| INDEX_CHANGED)?;
+    let mut at = root.to_path_buf();
+    let mut steps: Vec<(PathBuf, bool)> = vec![];
+    for part in below.components() {
+        at.push(part);
+        steps.push((at.clone(), false));
+    }
+    if steps.is_empty() {
+        steps.push((at, true));
+    }
+    for (path, follow) in steps {
+        match folder_stat(&path, follow) {
+            Ok(found) if found.is_dir() => {}
+            Ok(found) if found.is_symlink() => return Err(INDEX_CHANGED),
+            Ok(_) => return Err(FOLDER_UNREADABLE),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(FOLDER_UNREADABLE),
+        }
+    }
+    Ok(true)
+}
+
+/// Which change a split or regroup asks for.
+#[derive(Clone, Copy)]
+enum FolderEdit<'a> {
+    /// List the parts of this folder model, by its id.
+    Split(&'a str),
+    /// Take back the choice made for this folder, by its key.
+    Regroup(&'a str),
+}
+
+/// What an edit decides on, read before the walk and again before it writes.
+#[derive(Debug, PartialEq)]
+struct EditArea {
+    root: String,
+    /// The chosen folder below the root.
+    rel: String,
+    /// A folder above it is listed as one model.
+    owned_above: bool,
+    choices: HashSet<String>,
+}
+
+/// Read what an edit of one library's folder starts from. The folder comes from the index:
+/// the model being split, or a split the library has stored.
+fn read_edit_area(conn: &Connection, lib_id: &str, edit: FolderEdit) -> Result<EditArea, &'static str> {
+    let failed = |_: rusqlite::Error| UPDATE_FAILED;
+    let root: String = conn
+        .query_row("SELECT path FROM libraries WHERE id=?1", params![lib_id], |r| r.get(0))
+        .optional()
+        .map_err(failed)?
+        .ok_or(INDEX_CHANGED)?;
+    let choices = read_choices(conn, lib_id).map_err(failed)?;
+    let root_path = Path::new(&root);
+    let (rel, dir) = match edit {
+        FolderEdit::Split(model_id) => {
+            let folder: String = conn
+                .query_row("SELECT folder FROM models WHERE id=?1 AND library_id=?2", params![model_id, lib_id], |r| r.get(0))
+                .optional()
+                .map_err(failed)?
+                // A folder model's id starts with `m`; a file model can't be split.
+                .filter(|_| model_id.starts_with('m'))
+                .ok_or(INDEX_CHANGED)?;
+            let rel = choice_key(root_path, Path::new(&folder)).ok_or(INDEX_CHANGED)?;
+            let dir = folder_path(root_path, &rel)?;
+            // Spelled any other way, the walk would not list what was indexed.
+            if dir.as_os_str() != folder.as_str() {
+                return Err(UPDATE_FAILED);
+            }
+            (rel, dir)
+        }
+        FolderEdit::Regroup(rel) => {
+            if !choices.contains(rel) {
+                return Err(INDEX_CHANGED);
+            }
+            (rel.to_string(), folder_path(root_path, rel)?)
+        }
+    };
+    let owned_above = folder_model_above(conn, lib_id, &dir).map_err(failed)?;
+    Ok(EditArea { root, rel, owned_above, choices })
+}
+
+/// Whether a folder above `dir` is listed as one model, which then holds `dir`'s files.
+fn folder_model_above(conn: &Connection, lib_id: &str, dir: &Path) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare("SELECT folder FROM models WHERE library_id=?1 AND id LIKE 'm%'")?;
+    let mut rows = statement.query(params![lib_id])?;
+    while let Some(row) = rows.next()? {
+        let folder: String = row.get(0)?;
+        let above = Path::new(&folder);
+        if dir != above && dir.starts_with(above) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the choice `key` is for the folder `rel` or for one inside it.
+fn within(rel: &str, key: &str) -> bool {
+    rel.is_empty() || key.strip_prefix(rel).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Folders found by a walk, with their own files and modification time.
+type Walked = BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>;
+
+/// What an edit is going to write, decided from the disk with no lock held.
+struct EditPlan {
+    /// `None`: only the choice is forgotten and the index stays as it is.
+    records: Option<Vec<ModelRecord>>,
+    /// Paths the walk had the name of and couldn't read.
+    unreadable: Vec<PathBuf>,
+}
+
+/// Stop an edit whose claim was flagged.
+fn check_edit(cancel: &AtomicBool) -> Result<(), &'static str> {
+    if cancel.load(Ordering::SeqCst) { Err(EDIT_STOPPED) } else { Ok(()) }
+}
+
+/// Walk the chosen folder as a scan would. A walk that fails outright is an error.
+fn walk_folder(dir: &Path, cancel: &Arc<AtomicBool>) -> Result<(Walked, WalkReport), &'static str> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        tests::edit_step("walk");
+        #[cfg(test)]
+        tests::during_edit_walk(dir);
+        let found = Arc::new(Mutex::new(Walked::new()));
+        let sink = found.clone();
+        let report = collect_tree(dir, cancel.clone(), WALK_THREADS, Arc::new(move |p, f, m| {
+            sink.lock().unwrap().insert(p, (f, m));
+        }));
+        #[cfg(test)]
+        let report = tests::after_edit_walk(dir, report);
+        let dirs = std::mem::take(&mut *found.lock().unwrap());
+        (dirs, report)
+    }))
+    .map_err(|_| FOLDER_UNREADABLE)
+}
+
+/// Whether enough of the library can be read to believe that a folder is missing or holds
+/// no model: the root lists something, which an unmounted drive's folder doesn't, and the
+/// nearest folder above that is still there can be listed.
+fn library_can_be_read(root: &Path, dir: &Path) -> bool {
+    let root_lists = std::fs::read_dir(root).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))));
+    if !root_lists || dir == root {
+        return root_lists;
+    }
+    for above in dir.ancestors().skip(1) {
+        match folder_stat(above, above == root) {
+            Ok(_) => return std::fs::read_dir(above).is_ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// The records an edit writes: the folders found below the chosen one, grouped as the
+/// choices will be once it is done.
+fn records_to_write(area: &EditArea, splitting: bool, dirs: &Walked, cancel: &AtomicBool) -> Result<Vec<ModelRecord>, &'static str> {
+    let root = Path::new(&area.root);
+    let mut choices = area.choices.clone();
+    if splitting {
+        choices.insert(area.rel.clone());
+    } else {
+        choices.retain(|key| !within(&area.rel, key));
+    }
+    let mut records = Vec::new();
+    #[cfg(test)]
+    tests::edit_step("group");
+    for mut listed in group_split(root, dirs, &choices) {
+        check_edit(cancel)?;
+        let files = std::mem::take(&mut listed.model.files);
+        records.push(compute_keyed_record(root, listed.key(), listed.model.fingerprint, files));
+    }
+    Ok(records)
+}
+
+/// Read the folder from disk and group it as the new choices say.
+fn plan_edit(area: &EditArea, edit: FolderEdit, cancel: &Arc<AtomicBool>) -> Result<EditPlan, &'static str> {
+    let root = Path::new(&area.root);
+    let dir = folder_path(root, &area.rel)?;
+    let splitting = matches!(edit, FolderEdit::Split(_));
+    let there = folder_is_there(root, &dir)?;
+    let (dirs, unreadable) = if there {
+        let (dirs, report) = walk_folder(&dir, cancel)?;
+        // A stopped walk returns what it had, so check before believing any of it.
+        check_edit(cancel)?;
+        if !report.errors.is_empty() {
+            return Err(FOLDER_UNREADABLE);
+        }
+        (dirs, report.unreadable)
+    } else {
+        (Walked::new(), vec![])
+    };
+
+    let holds_a_model = dirs.values().any(|(files, _)| files.iter().any(|f| is_model_file(&f.ext)));
+    if !holds_a_model && !library_can_be_read(root, &dir) {
+        return Err(FOLDER_UNREADABLE);
+    }
+    if splitting {
+        if !there {
+            return Err(INDEX_CHANGED);
+        }
+        // A folder listed whole above this one holds these files already.
+        if holds_a_model && area.owned_above {
+            return Err(INDEX_CHANGED);
+        }
+    } else if !holds_a_model || area.owned_above {
+        // Nothing to list from here: only the choice goes.
+        return Ok(EditPlan { records: None, unreadable });
+    }
+
+    let records = records_to_write(area, splitting, &dirs, cancel)?;
+    Ok(EditPlan { records: Some(records), unreadable })
+}
+
+/// Whether the library has an indexed file at or below one of `paths`.
+fn indexed_below(conn: &Connection, lib_id: &str, paths: &[PathBuf]) -> rusqlite::Result<bool> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    // Match the index's lossy spelling; collisions safely refuse an edit. Compare whole
+    // components, so that `A` doesn't cover `AB`.
+    let paths: HashSet<PathBuf> = paths.iter().map(|path| PathBuf::from(path.to_string_lossy().as_ref())).collect();
+    let mut statement = conn.prepare("SELECT f.path FROM files f JOIN models m ON m.id=f.model_id WHERE m.library_id=?1")?;
+    let mut rows = statement.query(params![lib_id])?;
+    while let Some(row) = rows.next()? {
+        let file: String = row.get(0)?;
+        if Path::new(&file).ancestors().any(|at| paths.contains(at)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Delete this library's models at or below `dir`, and return their ids and their files'.
+fn delete_models_below(conn: &Connection, lib_id: &str, dir: &Path) -> rusqlite::Result<(HashSet<String>, HashSet<i64>)> {
+    let models: Vec<(String, String)> = conn
+        .prepare("SELECT id, folder FROM models WHERE library_id=?1")?
+        .query_map(params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let (mut ids, mut files) = (HashSet::new(), HashSet::new());
+    let mut files_of = conn.prepare("SELECT id FROM files WHERE model_id=?1")?;
+    for (id, folder) in models {
+        if !Path::new(&folder).starts_with(dir) {
+            continue;
+        }
+        for file in files_of.query_map(params![id], |r| r.get(0))? {
+            files.insert(file?);
+        }
+        conn.execute("DELETE FROM models WHERE id=?1 AND library_id=?2", params![id, lib_id])?;
+        ids.insert(id);
+    }
+    Ok((ids, files))
+}
+
+/// Delete the search rows of the given models and files, in one pass over the search
+/// table, which has no index on what a row points at.
+fn delete_search_rows(conn: &Connection, models: &HashSet<String>, files: &HashSet<i64>) -> rusqlite::Result<()> {
+    let mut stale: Vec<i64> = Vec::new();
+    {
+        let mut statement = conn.prepare("SELECT rowid, kind, ref_id FROM search_fts")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            // A file row holds its id as a number, a model row as text.
+            let gone = match (row.get_ref(1)?.as_str()?, row.get_ref(2)?) {
+                ("file", ValueRef::Integer(id)) => files.contains(&id),
+                ("folder", ValueRef::Text(id)) => std::str::from_utf8(id).is_ok_and(|id| models.contains(id)),
+                _ => false,
+            };
+            if gone {
+                stale.push(row.get(0)?);
+            }
+        }
+    }
+    let mut delete = conn.prepare("DELETE FROM search_fts WHERE rowid=?1")?;
+    for row in stale {
+        delete.execute(params![row])?;
+    }
+    Ok(())
+}
+
+/// Write a planned edit in one commit, or nothing.
+fn commit_edit(
+    db: &Mutex<Connection>,
+    cancel: &AtomicBool,
+    lib_id: &str,
+    edit: FolderEdit,
+    area: &EditArea,
+    plan: &EditPlan,
+) -> Result<SplitChange, &'static str> {
+    let failed = |_: rusqlite::Error| UPDATE_FAILED;
+    let Some(mut conn) = lock_for_write(db, cancel, Publish::Edit) else {
+        check_edit(cancel)?;
+        return Err(UPDATE_FAILED);
+    };
+    #[cfg(test)]
+    tests::after_edit_check();
+    let tx = conn.transaction().map_err(failed)?;
+    // The walk ran with no lock held, so the index may have changed under it.
+    if read_edit_area(&tx, lib_id, edit)? != *area {
+        return Err(INDEX_CHANGED);
+    }
+    // Before anything is deleted: what could not be read must hold nothing that is indexed.
+    if indexed_below(&tx, lib_id, &plan.unreadable).map_err(failed)? {
+        return Err(FOLDER_UNREADABLE);
+    }
+    let splitting = matches!(edit, FolderEdit::Split(_));
+    if splitting && plan.records.as_ref().map_or(0, Vec::len) < 2 {
+        return Err(TOO_FEW_MODELS);
+    }
+
+    if splitting {
+        tx.execute("INSERT OR IGNORE INTO split_folders (library_id, rel_path) VALUES (?1,?2)", params![lib_id, area.rel])
+            .map_err(failed)?;
+    } else {
+        for key in area.choices.iter().filter(|key| within(&area.rel, key)) {
+            tx.execute("DELETE FROM split_folders WHERE library_id=?1 AND rel_path=?2", params![lib_id, key])
+                .map_err(failed)?;
+        }
+    }
+    let mut change = SplitChange { lib: lib_id.to_string(), rel: area.rel.clone(), outcome: "forgotten", models: 0, model_id: None };
+    let Some(records) = &plan.records else {
+        tx.commit().map_err(failed)?;
+        return Ok(change);
+    };
+
+    let dir = folder_path(Path::new(&area.root), &area.rel)?;
+    for record in records {
+        let owner: Option<String> = tx
+            .query_row("SELECT library_id FROM models WHERE id=?1", params![record.id], |r| r.get(0))
+            .optional()
+            .map_err(failed)?;
+        if owner.is_some_and(|owner| owner != lib_id) {
+            return Err(LISTED_ELSEWHERE);
+        }
+    }
+    let (old_models, old_files) = delete_models_below(&tx, lib_id, &dir).map_err(failed)?;
+    for record in records {
+        insert_record_strict(&tx, lib_id, record).map_err(failed)?;
+    }
+    delete_search_rows(&tx, &old_models, &old_files).map_err(failed)?;
+    let ids: Vec<&str> = records.iter().map(|record| record.id.as_str()).collect();
+    add_search_rows(&tx, Some(&ids)).map_err(failed)?;
+    set_thumbs_pending(&tx, lib_id).map_err(failed)?;
+    tx.commit().map_err(failed)?;
+
+    change.outcome = "done";
+    change.models = records.len() as u32;
+    if !splitting && records.len() == 1 {
+        change.model_id = Some(records[0].id.clone());
+    }
+    Ok(change)
+}
+
+/// An edit's claim. Dropped on every way out, a panic included, it frees the library and
+/// then, unless the claim was flagged, has the library's pictures brought up to date: a
+/// repair that gave way to the edit, or skipped the library while it was held, is due.
+struct EditClaim<'a> {
+    flags: &'a ScanFlags,
+    id: &'a str,
+    flag: Arc<AtomicBool>,
+    repair: &'a dyn Fn(),
+}
+
+impl Drop for EditClaim<'_> {
+    fn drop(&mut self) {
+        // Released first: a repair only takes a free library, and once the claim is gone
+        // no stop or rescan can flag it.
+        self.flags.release(self.id, &self.flag);
+        if !self.flag.load(Ordering::SeqCst) {
+            (self.repair)();
+        }
+    }
+}
+
+/// Split or regroup one folder. `repair` starts the picture repair that follows.
+fn edit_folder(
+    db: &Mutex<Connection>,
+    flags: &ScanFlags,
+    lib_id: &str,
+    edit: FolderEdit,
+    events: &dyn Fn(ScanEvent),
+    repair: &dyn Fn(),
+) -> Result<SplitChange, &'static str> {
+    let flag = flags.claim_edit(lib_id, events).map_err(|refusal| refusal.message())?;
+    let claim = EditClaim { flags, id: lib_id, flag, repair };
+    // Each lock is let go before the next step: nothing is walked or grouped under it.
+    let area = {
+        let conn = db.lock().map_err(|_| UPDATE_FAILED)?;
+        read_edit_area(&conn, lib_id, edit)?
+    };
+    let plan = plan_edit(&area, edit, &claim.flag)?;
+    commit_edit(db, &claim.flag, lib_id, edit, &area, &plan)
+}
+
+/// Run an edit off the main thread. One that fails outright is reported like any other.
+async fn off_the_main_thread(
+    job: impl FnOnce() -> Result<SplitChange, &'static str> + Send + 'static,
+) -> Result<SplitChange, String> {
+    match tauri::async_runtime::spawn_blocking(job).await {
+        Ok(result) => result.map_err(str::to_string),
+        Err(e) => {
+            eprintln!("[split] edit join error: {e}");
+            Err(UPDATE_FAILED.to_string())
+        }
+    }
+}
+
+/// Bring one library's pictures up to date in the background, if it is idle.
+fn repair_in_background(app: &tauri::AppHandle, lib_id: &str) {
+    let (app, lib_id) = (app.clone(), lib_id.to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = app.state::<Db>();
+        let flags = app.state::<ScanFlags>();
+        repair_library(&db.0, &lib_id, &flags, &thumb_root_reachable, &app_thumbs(&app), &app_events(&app));
+    });
+}
+
+/// `edit_folder` as the app runs it.
+fn edit_in_app(app: &tauri::AppHandle, lib_id: &str, edit: FolderEdit) -> Result<SplitChange, &'static str> {
+    let db = app.state::<Db>();
+    let flags = app.state::<ScanFlags>();
+    edit_folder(&db.0, &flags, lib_id, edit, &app_events(app), &|| repair_in_background(app, lib_id))
+}
+
 // ── Tauri commands ───────────────────────────────────────────────────────────
+
+/// List the parts of one folder model as models of their own.
+// Why async + spawn_blocking: Tauri v2 runs a synchronous command on the main thread, and
+// this walks a folder, which on a network share can take a long time.
+#[tauri::command]
+pub async fn split_folder(app: tauri::AppHandle, lib: String, model_id: String) -> Result<SplitChange, String> {
+    off_the_main_thread(move || edit_in_app(&app, &lib, FolderEdit::Split(&model_id))).await
+}
+
+/// Take back one split, or only forget it when there is nothing to list from the folder.
+// Off the main thread for the same reason as `split_folder`.
+#[tauri::command]
+pub async fn regroup_folder(app: tauri::AppHandle, lib: String, rel: String) -> Result<SplitChange, String> {
+    off_the_main_thread(move || edit_in_app(&app, &lib, FolderEdit::Regroup(&rel))).await
+}
+
 #[tauri::command]
 pub fn get_dataset(db: State<Db>) -> Result<Dataset, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -2086,14 +2995,186 @@ fn build_model_full(conn: &Connection, id: &str) -> rusqlite::Result<Option<Mode
         parts, extras,
         print_time: None, filament: None, makes: None, volume: None,
         file_count, total_size, thumb, preview, dim_w, dim_d, dim_h,
-        file_types, parts_count, real: true, print_status,
+        file_types, parts_count, real: true, print_status, split_preview: None, split_of: None,
     }))
+}
+
+/// `get_model`'s answer: the model, with what it has to do with splitting.
+fn model_with_split(db: &Mutex<Connection>, id: &str) -> Result<Option<Model>, String> {
+    let (mut model, context) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let Some(model) = build_model_full(&conn, id).map_err(|e| e.to_string())? else { return Ok(None) };
+        let context = read_split_context(&conn, &model).map_err(|e| e.to_string())?;
+        (model, context)
+    };
+    // Counting groups the model's files, which is done with the database free.
+    if let Some(context) = context {
+        model.split_preview = split_preview(&context, &model);
+        model.split_of = context.split_of;
+    }
+    Ok(Some(model))
+}
+
+/// What `get_model` reads about splitting, under the lock that reads the model's files.
+struct SplitContext {
+    lib: String,
+    root: String,
+    choices: HashSet<String>,
+    split_of: Option<SplitLink>,
+}
+
+fn read_split_context(conn: &Connection, model: &Model) -> rusqlite::Result<Option<SplitContext>> {
+    let library: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT l.id, l.path, l.name FROM libraries l JOIN models m ON m.library_id=l.id WHERE m.id=?1",
+            params![model.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((lib, root, name)) = library else { return Ok(None) };
+    let choices = read_choices(conn, &lib)?;
+    let split_of = nearest_split(conn, &lib, Path::new(&root), model, &choices)?.map(|rel| split_link(&lib, &name, &rel));
+    Ok(Some(SplitContext { lib, root, choices, split_of }))
+}
+
+/// The key of the nearest split a model is listed from: a choice for a folder above the
+/// model's own or, for a file model, for its own. A split under a folder that is listed
+/// whole lists nothing, so it is passed over.
+fn nearest_split(
+    conn: &Connection,
+    lib_id: &str,
+    root: &Path,
+    model: &Model,
+    choices: &HashSet<String>,
+) -> rusqlite::Result<Option<String>> {
+    if choices.is_empty() {
+        return Ok(None);
+    }
+    let above = if model.id.starts_with('f') { 0 } else { 1 };
+    for dir in Path::new(&model.folder).ancestors().skip(above) {
+        // Nothing above the library root is a choice.
+        let Some(rel) = choice_key(root, dir) else { break };
+        if choices.contains(&rel) && !folder_model_above(conn, lib_id, dir)? {
+            return Ok(Some(rel));
+        }
+    }
+    Ok(None)
+}
+
+/// A split folder by its key, named after itself or, for the root, after its library.
+fn split_link(lib_id: &str, library_name: &str, rel: &str) -> SplitLink {
+    let name = if rel.is_empty() { library_name } else { rel.rsplit('/').next().unwrap_or(rel) };
+    SplitLink { lib: lib_id.to_string(), rel: rel.to_string(), name: name.to_string() }
+}
+
+/// What splitting a folder model would list, counted from its indexed files. `None` when
+/// it isn't a folder model that could be split, or would list fewer than two.
+fn split_preview(context: &SplitContext, model: &Model) -> Option<SplitPreview> {
+    if !model.id.starts_with('m') {
+        return None;
+    }
+    let root = Path::new(&context.root);
+    let rel = choice_key(root, Path::new(&model.folder))?;
+    // As a split would: it refuses a folder it can't spell back from its key.
+    if context.choices.contains(&rel) || folder_path(root, &rel).ok()?.as_os_str() != model.folder.as_str() {
+        return None;
+    }
+    let mut dirs = Walked::new();
+    for file in &model.files {
+        let path = file.path.as_deref()?;
+        let (files, _) = dirs.entry(Path::new(path).parent()?.to_path_buf()).or_default();
+        files.push(ScannedFile { name: file.name.clone(), ext: file.ftype.clone(), size: file.size, path: path.to_string() });
+    }
+    let mut choices = context.choices.clone();
+    choices.insert(rel);
+    let listed = group_split(root, &dirs, &choices);
+    if listed.len() < 2 {
+        return None;
+    }
+    let shown: usize = listed.iter().map(|m| m.model.files.len()).sum();
+    Some(SplitPreview {
+        lib: context.lib.clone(),
+        models: listed.len() as u32,
+        hidden: model.files.len().saturating_sub(shown) as u32,
+    })
+}
+
+/// Every split the user has made in the libraries there are.
+fn split_links(conn: &Connection) -> rusqlite::Result<Vec<SplitLink>> {
+    let mut statement = conn.prepare(
+        "SELECT s.library_id, l.name, s.rel_path FROM split_folders s JOIN libraries l ON l.id=s.library_id
+         ORDER BY l.name, s.rel_path",
+    )?;
+    let links = statement
+        .query_map([], |r| Ok(split_link(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?)))?
+        .collect();
+    links
+}
+
+/// One split folder as its screen shows it, from the index alone.
+fn split_folder_view(conn: &Connection, lib_id: &str, rel: &str) -> rusqlite::Result<SplitFolder> {
+    let mut view = SplitFolder { lib: lib_id.into(), rel: rel.into(), name: String::new(), state: "gone", inner: 0, members: vec![] };
+    let library: Option<(String, String)> = conn
+        .query_row("SELECT path, name FROM libraries WHERE id=?1", params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let choices = read_choices(conn, lib_id)?;
+    let Some((root, library_name)) = library.filter(|_| choices.contains(rel)) else { return Ok(view) };
+    view.name = split_link(lib_id, &library_name, rel).name;
+    view.state = "active";
+    view.inner = choices.iter().filter(|key| key.as_str() != rel && within(rel, key)).count() as u32;
+    // A key that names no folder lists nothing; it can still be seen.
+    let Ok(dir) = folder_path(Path::new(&root), rel) else { return Ok(view) };
+    if folder_model_above(conn, lib_id, &dir)? {
+        view.state = "dormant";
+    }
+    let models: Vec<(String, String)> = conn
+        .prepare("SELECT id, folder FROM models WHERE library_id=?1")?
+        .query_map(params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut files_of = conn.prepare("SELECT path, type FROM files WHERE model_id=?1 ORDER BY path")?;
+    for (id, folder) in models {
+        if !Path::new(&folder).starts_with(&dir) {
+            continue;
+        }
+        // Twins share a folder, so a file model is shown by its first model file.
+        let (kind, shown) = if id.starts_with('f') {
+            let mut files = files_of.query(params![id])?;
+            let mut shown = folder;
+            while let Some(file) = files.next()? {
+                if is_model_file(&file.get::<_, String>(1)?) {
+                    shown = file.get(0)?;
+                    break;
+                }
+            }
+            ("file", shown)
+        } else {
+            ("folder", folder)
+        };
+        let below = choice_key(&dir, Path::new(&shown)).unwrap_or(shown);
+        let rel = if below.is_empty() { ".".to_string() } else { below };
+        view.members.push(SplitMember { id, rel, kind });
+    }
+    view.members.sort_by(|a, b| (&a.rel, &a.id).cmp(&(&b.rel, &b.id)));
+    Ok(view)
 }
 
 #[tauri::command]
 pub fn get_model(db: State<Db>, id: String) -> Result<Option<Model>, String> {
+    model_with_split(&db.0, &id)
+}
+
+/// The split folders of every library.
+#[tauri::command]
+pub fn list_split_folders(db: State<Db>) -> Result<Vec<SplitLink>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    build_model_full(&conn, &id).map_err(|e| e.to_string())
+    split_links(&conn).map_err(|e| e.to_string())
+}
+
+/// One split folder and the models listed from it.
+#[tauri::command]
+pub fn get_split_folder(db: State<Db>, lib: String, rel: String) -> Result<SplitFolder, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    split_folder_view(&conn, &lib, &rel).map_err(|e| e.to_string())
 }
 
 /// Rename a creator (persisted as an override that survives rescans). Returns the
@@ -2527,12 +3608,18 @@ pub fn rescan_library(app: tauri::AppHandle, db: State<Db>, id: String, force: O
 /// Stop an in-flight scan for a library without removing it (the Stop button).
 #[tauri::command]
 pub fn cancel_scan(app: tauri::AppHandle, db: State<Db>, id: String) -> Result<(), String> {
-    if !app.state::<ScanFlags>().cancel(&id, Some(Instant::now())) {
-        if let Ok(conn) = db.0.lock() {
+    stop_library(&db.0, &app.state::<ScanFlags>(), &id, Instant::now());
+    Ok(())
+}
+
+/// Stop whatever is working on a library. A scan stopped, or nothing to stop, leaves the
+/// row idle; stopping a picture repair or an edit leaves its status alone.
+fn stop_library(db: &Mutex<Connection>, flags: &ScanFlags, id: &str, at: Instant) {
+    if !flags.cancel(id, Some(at)) {
+        if let Ok(conn) = db.lock() {
             let _ = conn.execute("UPDATE libraries SET status='idle', last='just now' WHERE id=?1", params![id]);
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -2635,15 +3722,35 @@ pub fn save_thumb(
 /// Rebuild the Quick Find FTS index from the base tables (run after a scan).
 fn rebuild_fts(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM search_fts", [])?;
+    add_search_rows(conn, None)
+}
+
+/// Add the search rows of the models with these ids and of their files, or with `None`
+/// those of every model. The ids are bound as one JSON array, so there can be any number
+/// of them; an empty list adds nothing.
+fn add_search_rows(conn: &Connection, model_ids: Option<&[&str]>) -> rusqlite::Result<()> {
+    let ids = model_ids
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let (files_of, model_of) = match ids {
+        Some(_) => (
+            "WHERE f.model_id IN (SELECT value FROM json_each(?1))",
+            "WHERE m.id IN (SELECT value FROM json_each(?1))",
+        ),
+        None => ("", ""),
+    };
     // One row per file (file-name search) — ALL files, not just "printable"
     // parts. `is_part=0` is the "Project & source files" bucket (.blend, slicer
     // projects, archives); without this a user couldn't find a .blend by name.
     // `kind` stays 'file' either way so quick_search/quick_file_by_id (which
     // don't filter on is_part) keep working unchanged.
     conn.execute(
-        "INSERT INTO search_fts (kind, ref_id, text)
-         SELECT 'file', f.id, f.name FROM files f",
-        [],
+        &format!(
+            "INSERT INTO search_fts (kind, ref_id, text)
+             SELECT 'file', f.id, f.name FROM files f {files_of}"
+        ),
+        rusqlite::params_from_iter(&ids),
     )?;
     // One row per model: name + folder path (RELATIVE to its library root) +
     // tags. Indexing the absolute path pollutes every model with the library
@@ -2660,17 +3767,19 @@ fn rebuild_fts(conn: &Connection) -> rusqlite::Result<()> {
     // string — but a stale row after e.g. a library path edit shouldn't be
     // impossible), fall back to the full folder rather than a garbled offset.
     conn.execute(
-        "INSERT INTO search_fts (kind, ref_id, text)
-         SELECT 'folder', m.id,
-                m.name || ' ' ||
-                REPLACE(REPLACE(REPLACE(
-                    CASE WHEN SUBSTR(m.folder, 1, LENGTH(l.path)) = l.path
-                         THEN SUBSTR(m.folder, LENGTH(l.path) + 1)
-                         ELSE m.folder END,
-                '/', ' '), '_', ' '), '-', ' ') || ' ' ||
-                COALESCE((SELECT group_concat(t.tag,' ') FROM tags t WHERE t.model_id=m.id),'')
-         FROM models m JOIN libraries l ON l.id = m.library_id",
-        [],
+        &format!(
+            "INSERT INTO search_fts (kind, ref_id, text)
+             SELECT 'folder', m.id,
+                    m.name || ' ' ||
+                    REPLACE(REPLACE(REPLACE(
+                        CASE WHEN SUBSTR(m.folder, 1, LENGTH(l.path)) = l.path
+                             THEN SUBSTR(m.folder, LENGTH(l.path) + 1)
+                             ELSE m.folder END,
+                    '/', ' '), '_', ' '), '-', ' ') || ' ' ||
+                    COALESCE((SELECT group_concat(t.tag,' ') FROM tags t WHERE t.model_id=m.id),'')
+             FROM models m JOIN libraries l ON l.id = m.library_id {model_of}"
+        ),
+        rusqlite::params_from_iter(&ids),
     )?;
     Ok(())
 }
@@ -2943,6 +4052,189 @@ pub fn set_setting(db: State<Db>, key: String, value: String) -> Result<(), Stri
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The grouping, record and insert code as released in 2.4.0, copied unchanged, so that a
+    /// library with no stored choice can be compared with what that release wrote.
+    mod released {
+        use super::super::{
+            auto_tags, color_for, file_name, fnv1a, geometry_for, is_generic_segment, is_image,
+            is_model_file, is_printable, iso_date, pick_preview, prettify, remember_name, slug,
+            GroupedModel, ModelRecord, ScannedFile,
+        };
+        use rusqlite::{params, Connection};
+        use std::collections::{BTreeMap, HashSet};
+        use std::path::{Path, PathBuf};
+
+        /// Group, compute and insert `dirs` exactly as that release did.
+        pub(super) fn index(conn: &Connection, lib_id: &str, root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) {
+            for gm in group_models(root, dirs) {
+                let rec = compute_record(root, &gm.dir, gm.fingerprint, gm.files);
+                insert_record(conn, lib_id, &rec).unwrap();
+            }
+        }
+
+// copy:begin
+fn compute_record(root: &Path, dir: &Path, mtime: i64, files: Vec<ScannedFile>) -> ModelRecord {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let segs: Vec<String> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+        .collect();
+
+    // Walk up past trailing generic "bucket" segments (Batman Helmet/STLs/,
+    // Dungeon Wall Set/Tiles/…) so the model's DISPLAY NAME comes from a
+    // meaningful ancestor instead of a format/export-stage folder. This only
+    // reshapes which segment plays which naming role below — `folder`/`id`
+    // (grouping/identity) is derived from `dir` unchanged, further down. `named`
+    // never shrinks below 1 element, so this can't walk past the creator segment
+    // and can't produce an empty name; because creator/collection/model are all
+    // re-derived from this SAME shrunk list (not just the model name in
+    // isolation), a consumed segment naturally takes over the next role down
+    // instead of being duplicated as both e.g. the collection and the model name.
+    let mut named: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
+    while named.len() > 1 && is_generic_segment(named[named.len() - 1]) {
+        named.pop();
+    }
+
+    let (creator_name, collection_name, model_name) = match named.len() {
+        0 => ("Uncategorized".to_string(), String::new(), prettify(&file_name(root))),
+        1 => ("Uncategorized".to_string(), String::new(), prettify(named[0])),
+        2 => (prettify(named[0]), String::new(), prettify(named[1])),
+        _ => (prettify(named[0]), prettify(named[1]), prettify(named[named.len() - 1])),
+    };
+
+    let folder = dir.to_string_lossy().to_string();
+    let model_id = format!("m{:x}", fnv1a(&folder));
+    let added = iso_date(mtime);
+    let printable: Vec<&ScannedFile> = files.iter().filter(|f| is_printable(&f.ext)).collect();
+    let total_size: u64 = files.iter().map(|f| f.size).sum();
+    let fcount = files.len() as u32;
+
+    let hay = format!(
+        "{} {} {}",
+        model_name,
+        rel.to_string_lossy(),
+        files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(" ")
+    );
+    let printable_exts: Vec<String> = printable.iter().map(|f| f.ext.clone()).collect();
+    let (tags, supports) = auto_tags(&hay, &printable_exts, printable.len() > 1);
+    let preview = pick_preview(&files);
+
+    ModelRecord {
+        id: model_id,
+        name: model_name,
+        creator_slug: slug(&creator_name),
+        creator_name,
+        collection_slug: slug(&collection_name),
+        collection_name,
+        geometry: geometry_for(&folder),
+        color: color_for(&folder),
+        supports,
+        added,
+        folder,
+        file_count: fcount,
+        total_size,
+        dir_mtime: mtime,
+        preview,
+        tags,
+        files,
+    }
+}
+
+/// Insert one computed record (call inside a transaction).
+fn insert_record(conn: &Connection, lib_id: &str, rec: &ModelRecord) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO models (id, library_id, name, creator, collection, geometry, color,
+            license, source, source_url, supports, added, descr, folder, file_count, total_size, dir_mtime, preview)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'Unknown','Local','',?8,?9,'',?10,?11,?12,?13,?14)",
+        params![
+            rec.id, lib_id, rec.name, rec.creator_slug, rec.collection_slug,
+            rec.geometry, rec.color, rec.supports as i32, rec.added, rec.folder,
+            rec.file_count, rec.total_size as i64, rec.dir_mtime, rec.preview
+        ],
+    )?;
+    remember_name(conn, "creator", &rec.creator_slug, &rec.creator_name)?;
+    if !rec.collection_name.is_empty() {
+        remember_name(conn, "collection", &rec.collection_slug, &rec.collection_name)?;
+    }
+    for f in &rec.files {
+        let part = is_printable(&f.ext);
+        conn.execute(
+            "INSERT INTO files (model_id, name, type, size, path, is_part, geometry, color)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![rec.id, f.name, f.ext, f.size as i64, f.path, part as i32, geometry_for(&f.path), color_for(&f.path)],
+        )?;
+    }
+    for t in &rec.tags {
+        let _ = conn.execute("INSERT OR IGNORE INTO tags (model_id, tag) VALUES (?1,?2)", params![rec.id, t]);
+    }
+    Ok(())
+}
+// copy:end
+// copy:begin
+fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) -> Vec<GroupedModel> {
+    // A "candidate" directly holds loose media: a model file (printable or .blend)
+    // or an image.
+    let candidates: HashSet<PathBuf> = dirs
+        .iter()
+        .filter(|(_, (files, _))| files.iter().any(|f| is_model_file(&f.ext) || is_image(&f.ext)))
+        .map(|(p, _)| p.clone())
+        .collect();
+    // A model root is the SHALLOWEST candidate in its chain — a candidate with no
+    // candidate ancestor. So a model with loose images + nested STL subfolders is
+    // one model (the top), while a container (no loose media) lets each child be a
+    // model in its own right.
+    let roots: HashSet<PathBuf> = candidates
+        .iter()
+        .filter(|p| {
+            let mut cur = p.parent();
+            while let Some(c) = cur {
+                if candidates.contains(c) {
+                    return false; // a shallower candidate absorbs this one
+                }
+                if c == root {
+                    break;
+                }
+                cur = c.parent();
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    // Nearest ancestor-or-self model root for a directory (bounded by the library root).
+    let nearest_root = |d: &Path| -> Option<PathBuf> {
+        let mut cur: Option<&Path> = Some(d);
+        while let Some(c) = cur {
+            if roots.contains(c) {
+                return Some(c.to_path_buf());
+            }
+            if c == root {
+                break;
+            }
+            cur = c.parent();
+        }
+        None
+    };
+
+    let mut acc: BTreeMap<PathBuf, (Vec<ScannedFile>, i64)> = BTreeMap::new();
+    for (dirp, (files, mt)) in dirs {
+        if let Some(mr) = nearest_root(dirp) {
+            let e = acc.entry(mr).or_insert_with(|| (Vec::new(), 0));
+            e.0.extend(files.iter().map(|f| f.clone()));
+            if *mt > e.1 {
+                e.1 = *mt;
+            }
+        }
+    }
+
+    acc.into_iter()
+        .filter(|(_, (files, _))| files.iter().any(|f| is_model_file(&f.ext)))
+        .map(|(dir, (files, fingerprint))| GroupedModel { dir, files, fingerprint })
+        .collect()
+}
+// copy:end
+    }
 
     #[test]
     fn library_totals_count_only_its_models_and_files() {
@@ -4085,7 +5377,7 @@ mod tests {
         let gm = scan_groups(&root.0, 1).pop().unwrap();
         let mut batch = vec![compute_record(&root.0, &gm.dir, gm.fingerprint, gm.files)];
         let counters = Cell::new((0, 0));
-        flush_batch(&db, "lib", &mut batch, &counters);
+        flush_batch(&db, "lib", &mut batch, &counters, &AtomicBool::new(false));
         assert_eq!(counters.get().0, 1);
         assert!(model_exists(&db, &scan_id(&root.0, 0)));
         assert!(has_pending(&db));
@@ -4194,7 +5486,7 @@ mod tests {
         let gm = scan_groups(&root.0, 1).pop().unwrap();
         let mut batch = vec![compute_record(&root.0, &gm.dir, gm.fingerprint, gm.files)];
         let counters = Cell::new((0, 0));
-        flush_batch(&db, "lib", &mut batch, &counters);
+        flush_batch(&db, "lib", &mut batch, &counters, &AtomicBool::new(false));
         assert_eq!(counters.get().0, 0);
         assert!(!model_exists(&db, &scan_id(&root.0, 0)));
         assert!(!has_pending(&db));
@@ -4460,7 +5752,7 @@ mod tests {
         let counters = Cell::new((0, 0));
 
         assert!(found("gronkulator").is_empty(), "[scan/absent]");
-        flush_batch(&db, "lib", &mut vec![record()], &counters);
+        flush_batch(&db, "lib", &mut vec![record()], &counters, &AtomicBool::new(false));
         assert_eq!(found("gronkulator"), [id.clone()], "[scan/batch]");
 
         assert!(found("zebramaker").is_empty(), "[scan/rename before]");
@@ -4480,7 +5772,7 @@ mod tests {
                 params![dir.0.to_string_lossy()],
             )
             .unwrap();
-        flush_batch(&db, "lib", &mut vec![record()], &counters);
+        flush_batch(&db, "lib", &mut vec![record()], &counters, &AtomicBool::new(false));
         assert_eq!(found("gronkulator"), [id.clone()], "[scan/eject before]");
         db.lock().unwrap().execute("DELETE FROM libraries WHERE id=?1", params!["lib"]).unwrap();
         assert!(found("gronkulator").is_empty(), "[scan/eject]");
@@ -4556,7 +5848,7 @@ mod tests {
         conn.execute("UPDATE models SET thumb='' WHERE id='empty'", []).unwrap();
         add_file(&conn, "lost", "lost.stl");
         let db = Mutex::new(conn);
-        assert_eq!(clear_lost_thumbs(&db, "lib"), 1);
+        assert_eq!(clear_lost_thumbs(&db, "lib", &AtomicBool::new(false)), 1);
         let conn = db.lock().unwrap();
         let row: (Option<String>, i64, i64, i64) = conn.query_row("SELECT thumb,dim_w,dim_d,dim_h FROM models WHERE id='lost'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
         assert_eq!(row, (None, 11, 22, 33));
@@ -4577,7 +5869,7 @@ mod tests {
         add_model(&conn, &root, "one", "one", "", "one");
         conn.execute("UPDATE models SET thumb=?1", params![existing.to_string_lossy()]).unwrap();
         let db = Mutex::new(conn);
-        assert_eq!(clear_lost_thumbs(&db, "lib"), 0);
+        assert_eq!(clear_lost_thumbs(&db, "lib", &AtomicBool::new(false)), 0);
         assert_eq!(db.lock().unwrap().query_row("SELECT COUNT(*) FROM settings WHERE key=?1", params![pending_key("lib")], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
@@ -4587,7 +5879,7 @@ mod tests {
         add_model(&conn, &root, "one", "one", "", "one");
         conn.execute("UPDATE models SET thumb='new' WHERE id='one'", []).unwrap();
         let db = Mutex::new(conn);
-        assert_eq!(clear_checked_thumbs(&db, "lib", &[("one".into(), "old".into())]), 0);
+        assert_eq!(clear_checked_thumbs(&db, "lib", &[("one".into(), "old".into())], &AtomicBool::new(false)), 0);
         let conn = db.lock().unwrap();
         assert_eq!(conn.query_row("SELECT thumb FROM models WHERE id='one'", [], |r| r.get::<_, String>(0)).unwrap(), "new");
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM settings WHERE key=?1", params![pending_key("lib")], |r| r.get::<_, i64>(0)).unwrap(), 0);
@@ -4603,7 +5895,7 @@ mod tests {
         add_model(&conn, &root, "one", "one", "", "one");
         conn.execute("UPDATE models SET thumb=?1 WHERE id='one'", params![thumb]).unwrap();
         let db = Mutex::new(conn);
-        assert_eq!(clear_lost_thumbs(&db, "lib"), 0);
+        assert_eq!(clear_lost_thumbs(&db, "lib", &AtomicBool::new(false)), 0);
         assert_eq!(db.lock().unwrap().query_row("SELECT thumb FROM models WHERE id='one'", [], |r| r.get::<_, String>(0)).unwrap(), thumb);
     }
 
@@ -4742,7 +6034,7 @@ mod tests {
         let db = Mutex::new(conn);
         for (cancelled, reachable, saved, expected) in [(true, true, true, 1), (false, false, true, 1), (false, true, false, 1), (false, true, true, 0)] {
             set_thumbs_pending(&db.lock().unwrap(), "lib").unwrap();
-            finish_thumbs_pending(&db, "lib", cancelled, reachable, saved);
+            finish_thumbs_pending(&db, "lib", &AtomicBool::new(cancelled), reachable, saved);
             let count: i64 = db.lock().unwrap().query_row("SELECT COUNT(*) FROM settings WHERE key=?1", params![pending_key("lib")], |r| r.get(0)).unwrap();
             assert_eq!(count, expected);
         }
@@ -5218,5 +6510,3217 @@ mod tests {
         assert!(write_setting(&conn, "slicer_app", "orca").is_ok());
         assert_eq!(read_setting(&conn, "slicer_app"), Ok(Some("orca".to_string())));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ── splitting folders ────────────────────────────────────────────────────
+
+    type WriteHook = Box<dyn FnMut(Publish)>;
+
+    thread_local! {
+        static BEFORE_WRITE: std::cell::RefCell<Option<WriteHook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `lock_for_write` just before it takes the database.
+    pub(super) fn before_write(write: Publish) {
+        BEFORE_WRITE.with(|hook| if let Some(hook) = hook.borrow_mut().as_mut() { hook(write) });
+    }
+
+    struct Hooked;
+    impl Drop for Hooked {
+        fn drop(&mut self) { BEFORE_WRITE.with(|hook| *hook.borrow_mut() = None); }
+    }
+
+    /// Run `hook` before each guarded write made on this thread while the result lives.
+    fn before_each_write(hook: impl FnMut(Publish) + 'static) -> Hooked {
+        BEFORE_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Hooked
+    }
+
+    fn library_db(path: &Path, root: &Path) -> Mutex<Connection> {
+        let conn = crate::db::open(path).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        Mutex::new(conn)
+    }
+
+    /// A library folder and, beside it, a database that knows it as `lib`.
+    fn scan_fixture(test: &str) -> (TempRoot, PathBuf, Mutex<Connection>) {
+        let temp = TempRoot(std::env::temp_dir().join(format!("trove_{test}_{}", std::process::id())));
+        let _ = fs::remove_dir_all(&temp.0);
+        let root = temp.0.join("library");
+        fs::create_dir_all(&root).unwrap();
+        let db = library_db(&temp.0.join("index.db"), &root);
+        (temp, root, db)
+    }
+
+    /// Write each file under `root`; the sizes differ so that no preview choice is a tie.
+    fn tree(root: &Path, files: &[&str]) {
+        for (n, file) in files.iter().enumerate() {
+            touch(&root.join(file), 10 + n);
+        }
+    }
+
+    fn walk_dirs(root: &Path) -> BTreeMap<PathBuf, (Vec<ScannedFile>, i64)> {
+        let dirs = Arc::new(Mutex::new(BTreeMap::new()));
+        let found = dirs.clone();
+        collect_tree(root, Arc::new(AtomicBool::new(false)), 4, Arc::new(move |p, f, m| {
+            found.lock().unwrap().insert(p, (f, m));
+        }));
+        let dirs = dirs.lock().unwrap().clone();
+        dirs
+    }
+
+    /// Every stored column of every model, file, tag and name row.
+    fn dump(db: &Mutex<Connection>) -> Vec<String> {
+        let conn = db.lock().unwrap();
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT * FROM models ORDER BY id",
+            "SELECT * FROM files ORDER BY id",
+            "SELECT * FROM tags ORDER BY model_id, tag",
+            "SELECT * FROM names ORDER BY kind, id",
+        ] {
+            // `names` is created with the first model.
+            let Ok(mut st) = conn.prepare(sql) else { continue };
+            let width = st.column_count();
+            let rows = st
+                .query_map([], |r| {
+                    (0..width).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            for row in rows {
+                out.push(format!("{sql}: {:?}", row.unwrap()));
+            }
+        }
+        out
+    }
+
+    /// Index walked directories into a fresh database, as a forced scan does.
+    fn index_now(db: &Mutex<Connection>, root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) {
+        index_grouped_models(db, "lib", root, group_models(root, dirs), &HashMap::new(), &AtomicBool::new(false), |_| {});
+    }
+
+    #[test]
+    fn a_library_without_choices_is_indexed_exactly_as_released() {
+        let cases: [(&str, &[&str], usize); 6] = [
+            ("root beside folders", &["loose.stl", "cover.jpg", "A/a.stl", "Creator/B/b.stl"], 1),
+            ("buckets", &[
+                "Forge/Batman Helmet/STLs/part1.stl",
+                "Forge/Dragon Bust/Presupported/bust.stl",
+                "Files/Parts/model.stl",
+                "STL/x.stl",
+            ], 4),
+            ("images only", &[
+                "Gallery/pic.jpg",
+                "Gallery/sub/deeper.png",
+                "Model/m.stl",
+                "Shots/Images/a.jpg",
+                "Shots/Images/notes.txt",
+            ], 1),
+            ("nested", &[
+                "Squirtle/front.jpg",
+                "Squirtle/Life Sized/body.stl",
+                "Squirtle/150mm/body.stl",
+                "Tier/Goku Helmet/helmet.stl",
+                "Tier/Goku Helmet/render.png",
+                "Tier/Vegeta Helmet/helmet.stl",
+                "Creator/Collection/Model/x.step",
+                "Creator/notes.txt",
+                "Sources/only.blend",
+                "Sources/Supported/print-in-place PETG.3mf",
+            ], 5),
+            ("twins", &[
+                "A/Twin/t.stl",
+                "A/Twin/t.jpg",
+                "B/Twin/t.stl",
+                "B/Twin/t.jpg",
+                "C/Twin (file)/t.stl",
+            ], 3),
+            ("empty", &[], 0),
+        ];
+        assert_eq!(cases.len(), 6);
+        let mut failures = Vec::new();
+        for (case, files, models) in cases {
+            let (temp, root, db) = scan_fixture(&format!("released_{}", case.replace(' ', "_")));
+            tree(&root, files);
+            let before = library_db(&temp.0.join("released.db"), &root);
+            let dirs = walk_dirs(&root);
+            released::index(&before.lock().unwrap(), "lib", &root, &dirs);
+            index_now(&db, &root, &dirs);
+
+            let (expected, got) = (dump(&before), dump(&db));
+            let count = expected.iter().filter(|row| row.starts_with("SELECT * FROM models")).count();
+            if count != models {
+                failures.push(format!("{case}: the released code listed {count} models, expected {models}"));
+            }
+            if got != expected {
+                let missing: Vec<_> = expected.iter().filter(|row| !got.contains(row)).collect();
+                let extra: Vec<_> = got.iter().filter(|row| !expected.contains(row)).collect();
+                failures.push(format!("{case}: differs. missing {missing:#?} extra {extra:#?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn choices(rels: &[&str]) -> HashSet<String> {
+        rels.iter().map(|rel| rel.to_string()).collect()
+    }
+
+    /// What a grouping lists, one line per model (folder, stem, creator / collection / name,
+    /// files), mapped to the model's id.
+    fn listed(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>, chosen: &[&str]) -> BTreeMap<String, String> {
+        group_split(root, dirs, &choices(chosen))
+            .into_iter()
+            .map(|m| {
+                let stem = m.stem.clone().unwrap_or_else(|| "-".to_string());
+                let rec = compute_keyed_record(root, m.key(), m.model.fingerprint, m.model.files.clone());
+                let folder = Path::new(&rec.folder).strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                let mut names: Vec<&str> = rec.files.iter().map(|f| f.name.as_str()).collect();
+                names.sort();
+                let line = format!(
+                    "{folder} | {stem} | {} / {} / {} | {}",
+                    rec.creator_name,
+                    rec.collection_name,
+                    rec.name,
+                    names.join(", ")
+                );
+                (line, rec.id)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_chosen_folder_is_listed_by_stem_and_subfolder() {
+        let cases: [(&str, &[&str], &[&str], &[&str]); 8] = [
+            (
+                "loose files and subfolders",
+                &[
+                    "Pack/cover.jpg", "Pack/readme.txt", "Pack/Hook.stl", "Pack/Hook.3mf", "Pack/Hook.jpg",
+                    "Pack/hook.jpg", "Pack/Hook.v2.stl", "Pack/Scene.blend", "Pack/Stand.stl",
+                    "Pack/Stand/Stand.stl", "Pack/Stand (file)/s.stl", "Pack/Images/shot.png",
+                    "Pack/STL/part.stl", "Pack/Extras/Arms/left.stl",
+                ],
+                &["Pack"],
+                &[
+                    "Pack | Hook | Pack /  / Hook | Hook.3mf, Hook.jpg, Hook.stl",
+                    "Pack | Hook.v2 | Pack /  / Hook.v2 | Hook.v2.stl",
+                    "Pack | Scene | Pack /  / Scene | Scene.blend",
+                    "Pack | Stand | Pack /  / Stand | Stand.stl",
+                    "Pack/Stand | - | Pack /  / Stand | Stand.stl",
+                    "Pack/Stand (file) | - | Pack /  / Stand (file) | s.stl",
+                    "Pack/STL | - | Uncategorized /  / Pack | part.stl",
+                    "Pack/Extras/Arms | - | Pack / Extras / Arms | left.stl",
+                ],
+            ),
+            (
+                "the library root",
+                &["Hook.stl", "Clip.stl", "cover.jpg", "notes.txt", "Arms/left.stl", "Arms/right.stl"],
+                &[""],
+                &[
+                    " | Clip | Uncategorized /  / Clip | Clip.stl",
+                    " | Hook | Uncategorized /  / Hook | Hook.stl",
+                    "Arms | - | Uncategorized /  / Arms | left.stl, right.stl",
+                ],
+            ),
+            (
+                "a choice inside a choice",
+                &["Pack/Duo/a.stl", "Pack/Duo/b.stl", "Pack/Duo/In/c.stl", "Pack/top.stl"],
+                &["Pack", "Pack/Duo"],
+                &[
+                    "Pack | top | Pack /  / Top | top.stl",
+                    "Pack/Duo | a | Pack / Duo / A | a.stl",
+                    "Pack/Duo | b | Pack / Duo / B | b.stl",
+                    "Pack/Duo/In | - | Pack / Duo / In | c.stl",
+                ],
+            ),
+            (
+                "a choice below a model is dormant",
+                &["Box/box.stl", "Box/Inner/x.stl", "Box/Inner/y.stl"],
+                &["Box/Inner"],
+                &["Box | - | Uncategorized /  / Box | box.stl, x.stl, y.stl"],
+            ),
+            (
+                "a stem that reads like a bucket",
+                &["Widget/STL/STL.stl"],
+                &["Widget/STL"],
+                &["Widget/STL | STL | Widget /  / STL | STL.stl"],
+            ),
+            (
+                "trailing buckets are dropped before the stem",
+                &["Maker/Thing/Files/Supported/k.stl", "STL/q.stl"],
+                &["Maker/Thing/Files/Supported", "STL"],
+                &[
+                    "Maker/Thing/Files/Supported | k | Maker / Thing / K | k.stl",
+                    "STL | q | STL /  / Q | q.stl",
+                ],
+            ),
+            (
+                "a chosen folder without loose model files",
+                &["Shelf/front.jpg", "Shelf/STL one/a.stl", "Shelf/STL two/b.stl"],
+                &["Shelf"],
+                &[
+                    "Shelf/STL one | - | Shelf /  / STL One | a.stl",
+                    "Shelf/STL two | - | Shelf /  / STL Two | b.stl",
+                ],
+            ),
+            (
+                "choices that name no folder",
+                &["Pack/a.stl", "Pack/b.stl"],
+                &["pack", "Pac", "Pack/a.stl", "Gone"],
+                &["Pack | - | Uncategorized /  / Pack | a.stl, b.stl"],
+            ),
+        ];
+        assert_eq!(cases.len(), 8);
+        let mut failures = Vec::new();
+        for (n, (case, files, chosen, expected)) in cases.into_iter().enumerate() {
+            let (_temp, root, _db) = scan_fixture(&format!("shapes_{n}"));
+            tree(&root, files);
+            let got: Vec<String> = listed(&root, &walk_dirs(&root), chosen).into_keys().collect();
+            let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            expected.sort();
+            if got != expected {
+                failures.push(format!("{case}: got {got:#?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_file_model_is_identified_by_folder_and_stem() {
+        let (_temp, root, _db) = scan_fixture("file_model_identity");
+        tree(&root, &["Pack/Hook.stl", "Pack/Hook.jpg", "Pack/Clip.stl", "Pack/Arms/left.stl"]);
+        let dirs = walk_dirs(&root);
+        let pack = root.join("Pack");
+        let folder = pack.to_string_lossy().to_string();
+        let records: Vec<ModelRecord> = group_split(&root, &dirs, &choices(&["Pack"]))
+            .into_iter()
+            .map(|m| compute_keyed_record(&root, m.key(), m.model.fingerprint, m.model.files.clone()))
+            .collect();
+
+        let hook = records.iter().find(|r| r.name == "Hook").expect("Hook is listed");
+        let id = format!("f{:x}", fnv1a(&format!("{folder}\0Hook")));
+        assert_eq!(hook.id, id);
+        assert_eq!(hook.folder, folder, "a file model keeps its real folder");
+        assert_eq!((&hook.geometry, &hook.color), (&geometry_for(&id), &color_for(&id)));
+        assert_eq!((hook.dir_mtime, &hook.added), (dirs[&pack].1, &iso_date(dirs[&pack].1)));
+        assert_eq!(hook.preview.as_deref(), Some(pack.join("Hook.jpg").to_string_lossy().as_ref()));
+
+        let arms = records.iter().find(|r| r.name == "Arms").expect("Arms is listed");
+        let arms_folder = pack.join("Arms").to_string_lossy().to_string();
+        assert_eq!(arms.id, format!("m{:x}", fnv1a(&arms_folder)));
+        assert_eq!(arms.geometry, geometry_for(&arms_folder));
+
+        // New neighbours don't change what the old ones are called.
+        let before = listed(&root, &dirs, &["Pack"]);
+        tree(&root, &["Pack/Aaa.stl", "Pack/Zed/z.stl"]);
+        let after = listed(&root, &walk_dirs(&root), &["Pack"]);
+        assert_eq!(after.len(), before.len() + 2);
+        for (line, id) in &before {
+            assert_eq!(after.get(line), Some(id), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_tag_that_cannot_be_written_fails_only_the_strict_insert() {
+        let (_temp, root, db) = scan_fixture("strict_tags");
+        tree(&root, &["Pack/a_supported.stl", "Pack/b.stl"]);
+        let dirs = walk_dirs(&root);
+        let pack = root.join("Pack");
+        let rec = compute_record(&root, &pack, dirs[&pack].1, dirs[&pack].0.clone());
+        assert!(!rec.tags.is_empty());
+        let conn = db.lock().unwrap();
+        conn.execute_batch("CREATE TRIGGER no_tags BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'no tags'); END").unwrap();
+        assert!(insert_record_strict(&conn, "lib", &rec).is_err());
+        conn.execute("DELETE FROM models", []).unwrap();
+        assert!(insert_record(&conn, "lib", &rec).is_ok(), "a scan keeps the model without its tag");
+    }
+
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// A sink for scan events that keeps each one as the window would receive it.
+    fn sink(log: &Log) -> impl Fn(ScanEvent) {
+        let log = log.clone();
+        move |event| {
+            log.borrow_mut().push(match event {
+                ScanEvent::Progress(progress) => serde_json::to_string(&progress).unwrap(),
+                ScanEvent::DatasetChanged => "dataset-changed".to_string(),
+            })
+        }
+    }
+
+    fn recorder() -> (Log, impl Fn(ScanEvent)) {
+        let log = Log::default();
+        let events = sink(&log);
+        (log, events)
+    }
+
+    fn done(models: u32, files: u32, cancelled: bool, phase: &str, changed: u32) -> String {
+        format!(r#"{{"libId":"lib","models":{models},"files":{files},"done":true,"cancelled":{cancelled},"phase":"{phase}","changed":{changed}}}"#)
+    }
+
+    /// Walk the library and run the index pass of a scan that is not stopped.
+    fn scan(db: &Mutex<Connection>, root: &Path, force: bool) -> Option<Indexed> {
+        scan_index(db, "lib", root, &walk_dirs(root), force, &AtomicBool::new(false), &|_| {})
+    }
+
+    /// Each stored model as `folder | name | files`, the folder relative to the library.
+    fn stored(db: &Mutex<Connection>, root: &Path) -> Vec<String> {
+        let conn = db.lock().unwrap();
+        let mut st = conn.prepare("SELECT m.folder, m.name, f.name FROM models m JOIN files f ON f.model_id=m.id").unwrap();
+        let mut models: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).unwrap() {
+            let (folder, name, file) = row.unwrap();
+            let folder = Path::new(&folder).strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            models.entry(format!("{folder} | {name}")).or_default().push(file);
+        }
+        models
+            .into_iter()
+            .map(|(model, mut files)| {
+                files.sort();
+                format!("{model} | {}", files.join(", "))
+            })
+            .collect()
+    }
+
+    fn choose(db: &Mutex<Connection>, rel: &str) {
+        db.lock().unwrap().execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('lib', ?1)", params![rel]).unwrap();
+    }
+
+    /// Count every write to `models` from here on.
+    fn count_model_writes(db: &Mutex<Connection>) {
+        db.lock().unwrap().execute_batch(
+            "CREATE TABLE model_writes (n INTEGER);
+             CREATE TRIGGER write_insert AFTER INSERT ON models BEGIN INSERT INTO model_writes VALUES (1); END;
+             CREATE TRIGGER write_update AFTER UPDATE ON models BEGIN INSERT INTO model_writes VALUES (1); END;
+             CREATE TRIGGER write_delete AFTER DELETE ON models BEGIN INSERT INTO model_writes VALUES (1); END;",
+        )
+        .unwrap();
+    }
+
+    fn model_writes(db: &Mutex<Connection>) -> i64 {
+        db.lock().unwrap().query_row("SELECT COUNT(*) FROM model_writes", [], |r| r.get(0)).unwrap()
+    }
+
+    fn status(db: &Mutex<Connection>) -> String {
+        db.lock().unwrap().query_row("SELECT status FROM libraries WHERE id='lib'", [], |r| r.get(0)).unwrap()
+    }
+
+    const PACK: [&str; 4] = ["Pack/A/a.stl", "Pack/Hook.stl", "Pack/Hook.jpg", "Pack/cover.jpg"];
+    const PACK_WHOLE: [&str; 1] = ["Pack | Pack | Hook.jpg, Hook.stl, a.stl, cover.jpg"];
+    const PACK_SPLIT: [&str; 2] = ["Pack | Hook | Hook.jpg, Hook.stl", "Pack/A | A | a.stl"];
+
+    #[test]
+    fn a_scan_honors_stored_choices_and_keeps_them_across_eject() {
+        let (_temp, root, db) = scan_fixture("stored_choices");
+        tree(&root, &PACK);
+        // A choice made in another library says nothing about this one.
+        db.lock().unwrap().execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('other', 'Pack')", []).unwrap();
+        scan(&db, &root, false).unwrap();
+        assert_eq!(stored(&db, &root), PACK_WHOLE);
+
+        choose(&db, "Pack");
+        let forced = scan(&db, &root, true).unwrap();
+        assert_eq!((forced.total, forced.changed), (2, 2));
+        assert_eq!(stored(&db, &root), PACK_SPLIT);
+
+        count_model_writes(&db);
+        let unforced = scan(&db, &root, false).unwrap();
+        assert_eq!((unforced.total, unforced.changed), (2, 0));
+        assert_eq!(model_writes(&db), 0, "an unchanged split library is not rewritten");
+
+        // Eject, then add the same folder again.
+        db.lock().unwrap().execute("DELETE FROM libraries WHERE id='lib'", []).unwrap();
+        db.lock().unwrap().execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('lib','T','local',?1,'idle','')",
+            params![root.to_string_lossy()],
+        ).unwrap();
+        assert!(stored(&db, &root).is_empty());
+        scan(&db, &root, false).unwrap();
+        assert_eq!(stored(&db, &root), PACK_SPLIT);
+    }
+
+    #[test]
+    fn a_scan_honors_a_choice_committed_after_it_registered() {
+        let (_temp, root, db) = scan_fixture("late_choice");
+        tree(&root, &PACK);
+        // Enough folders for the walk to report progress, which is where the commit lands.
+        for n in 0..70 {
+            tree(&root, &[&format!("Other/M{n}/m.stl")]);
+        }
+        scan(&db, &root, false).unwrap();
+        assert!(stored(&db, &root).contains(&PACK_WHOLE[0].to_string()));
+
+        // An edit passes its last check, a scan takes the library over, the edit commits.
+        let flags = ScanFlags::default();
+        let edit = flags.claim_edit("lib", &|_| {}).unwrap();
+        let cancel = flags.fresh("lib");
+        assert!(edit.load(Ordering::SeqCst));
+        let committed = Cell::new(false);
+        scan_tree(&db, "lib", &root, false, &cancel, &|event| {
+            if matches!(event, ScanEvent::Progress(_)) && !committed.replace(true) {
+                choose(&db, "Pack");
+            }
+        })
+        .unwrap();
+        assert!(committed.get());
+        let stored = stored(&db, &root);
+        assert!(PACK_SPLIT.iter().all(|line| stored.contains(&line.to_string())), "{stored:?}");
+        assert!(!stored.contains(&PACK_WHOLE[0].to_string()), "{stored:?}");
+    }
+
+    #[test]
+    fn a_scan_that_cannot_read_the_choices_writes_and_prunes_nothing() {
+        let (_temp, root, db) = scan_fixture("unreadable_choices");
+        tree(&root, &PACK);
+        choose(&db, "Pack");
+        scan(&db, &root, false).unwrap();
+        // A change that any completed scan would write and prune.
+        fs::remove_file(root.join("Pack/A/a.stl")).unwrap();
+        tree(&root, &["New/n.stl"]);
+        db.lock().unwrap().execute_batch("ALTER TABLE split_folders RENAME TO moved").unwrap();
+        for force in [false, true] {
+            let before = dump(&db);
+            let (log, events) = recorder();
+            assert!(scan_index(&db, "lib", &root, &walk_dirs(&root), force, &AtomicBool::new(false), &events).is_none());
+            assert_eq!(dump(&db), before, "force {force}");
+            assert_eq!(status(&db), "error", "force {force}");
+            assert_eq!(*log.borrow(), [done(2, 3, false, "done", 0), "dataset-changed".to_string()], "force {force}");
+        }
+
+        // Stopped as well: the stop wins, and no status is written.
+        db.lock().unwrap().execute("UPDATE libraries SET status='idle'", []).unwrap();
+        let (log, events) = recorder();
+        assert!(scan_index(&db, "lib", &root, &walk_dirs(&root), false, &AtomicBool::new(true), &events).is_none());
+        assert_eq!(status(&db), "idle");
+        assert_eq!(*log.borrow(), [done(2, 3, true, "done", 0), "dataset-changed".to_string()]);
+    }
+
+    #[test]
+    fn a_scan_splits_a_folder_that_the_released_app_listed_whole() {
+        let cases: [(&str, bool, &[&str], &[&str]); 3] = [
+            ("loose file models", false, &PACK, &PACK_SPLIT),
+            ("only subfolders", false, &["Pack/A/a.stl", "Pack/B/b.stl", "Pack/cover.jpg"], &["Pack/A | A | a.stl", "Pack/B | B | b.stl"]),
+            ("cover deleted since", true, &["Pack/A/a.stl", "Pack/B/b.stl", "Pack/cover.jpg"], &["Pack/A | A | a.stl", "Pack/B | B | b.stl"]),
+        ];
+        assert_eq!(cases.len(), 3);
+        for (n, (case, drop_cover, files, expected)) in cases.into_iter().enumerate() {
+            let (_temp, root, db) = scan_fixture(&format!("downgrade_{n}"));
+            tree(&root, files);
+            choose(&db, "Pack");
+            // What 2.4.0, which knows no choices, leaves behind: the folder whole, at this
+            // scan version, with the fingerprint its own walk computed.
+            released::index(&db.lock().unwrap(), "lib", &root, &walk_dirs(&root));
+            db.lock().unwrap().execute(
+                "INSERT INTO settings (key,value) VALUES ('scan_version:lib', ?1)",
+                params![SCAN_VERSION.to_string()],
+            ).unwrap();
+            assert_eq!(stored(&db, &root).len(), 1, "{case}");
+            if drop_cover {
+                fs::remove_file(root.join("Pack/cover.jpg")).unwrap();
+            }
+            scan(&db, &root, false).unwrap();
+            assert_eq!(stored(&db, &root), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_batch_cancelled_while_it_waits_for_the_database_writes_nothing() {
+        for count in [1usize, 45] {
+            let (_temp, root, db) = scan_fixture(&format!("late_batch_{count}"));
+            for n in 0..count {
+                tree(&root, &[&format!("M{n}/m.stl")]);
+            }
+            let dirs = walk_dirs(&root);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let writes = std::rc::Rc::new(Cell::new(0));
+            let (stop, seen) = (cancel.clone(), writes.clone());
+            // Stopped after every earlier check, right before the batch takes the database.
+            let _hook = before_each_write(move |write| {
+                if write == Publish::Rows {
+                    seen.set(seen.get() + 1);
+                    stop.store(true, Ordering::SeqCst);
+                }
+            });
+            let (log, events) = recorder();
+            assert!(scan_index(&db, "lib", &root, &dirs, false, &cancel, &events).is_none());
+            assert_eq!(writes.get(), 1, "{count} models");
+            assert!(stored(&db, &root).is_empty(), "{count} models");
+            assert!(!has_pending(&db), "{count} models");
+            assert_eq!(*log.borrow(), [done(0, 0, true, "done", 0), "dataset-changed".to_string()]);
+        }
+    }
+
+    const CLOSED_REPAIR: &str = r#"{"libId":"lib","models":0,"files":0,"done":true,"cancelled":false,"phase":"previews","changed":0}"#;
+
+    #[test]
+    fn claims_keep_scans_repairs_and_edits_apart() {
+        let flags = std::rc::Rc::new(ScanFlags::default());
+        let log = Log::default();
+        // The closing event is sent while the claim map is held, so that nothing the
+        // displaced repair publishes can follow it.
+        let events = {
+            let (flags, send) = (flags.clone(), sink(&log));
+            move |event| {
+                assert!(flags.0.try_lock().is_err(), "an event left the claim map unlocked");
+                send(event)
+            }
+        };
+        let stopped = |flag: &Arc<AtomicBool>| flag.load(Ordering::SeqCst);
+
+        // An edit of an idle library; a second one is refused as an edit.
+        let edit = flags.claim_edit("lib", &events).unwrap();
+        assert_eq!(flags.claim_edit("lib", &events).err(), Some(EditRefusal::Editing));
+        assert!(!stopped(&edit));
+        // The watcher retries and the startup repair skips.
+        let event = Instant::now();
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Retry));
+        assert!(flags.try_claim("lib").is_none());
+        // Stop and eject stop it, without a watcher cutoff.
+        assert!(flags.cancel("lib", Some(event)));
+        assert!(stopped(&edit));
+        assert!(flags.cancel("lib", None));
+        flags.release("lib", &edit);
+        let WatchDecision::Claimed(watched) = flags.watcher_decision("lib", event, true) else { panic!("an edit's Stop must not drop later events") };
+        assert!(log.borrow().is_empty());
+
+        // A scan is refused as a scan, and keeps running.
+        assert_eq!(flags.claim_edit("lib", &events).err(), Some(EditRefusal::Scanning));
+        assert!(!stopped(&watched));
+        flags.release("lib", &watched);
+        let manual = flags.fresh("lib");
+        assert_eq!(flags.claim_edit("lib", &events).err(), Some(EditRefusal::Scanning));
+        assert!(!stopped(&manual));
+        flags.release("lib", &manual);
+        assert!(log.borrow().is_empty());
+
+        // An edit takes over from a repair and closes its indicator, once.
+        let repair = flags.try_claim("lib").unwrap();
+        assert!(matches!(flags.watcher_decision("lib", Instant::now(), true), WatchDecision::Retry));
+        let edit = flags.claim_edit("lib", &events).unwrap();
+        assert!(stopped(&repair));
+        assert!(!stopped(&edit));
+        assert_eq!(*log.borrow(), [CLOSED_REPAIR]);
+        flags.release("lib", &repair);
+        assert_eq!(flags.claim_edit("lib", &events).err(), Some(EditRefusal::Editing), "the old release changes nothing");
+
+        // A new scan replaces an edit.
+        let manual = flags.fresh("lib");
+        assert!(stopped(&edit));
+        flags.release("lib", &edit);
+        assert_eq!(flags.claim_edit("lib", &events).err(), Some(EditRefusal::Scanning));
+        flags.release("lib", &manual);
+        assert_eq!(log.borrow().len(), 1);
+
+        assert_eq!(EditRefusal::Scanning.message(), "Trove is scanning this library. Try again when it finishes, or stop the scan first.");
+        assert_eq!(EditRefusal::Editing.message(), "Trove is already changing this library. Try again when it finishes.");
+    }
+
+    #[test]
+    fn stop_writes_idle_and_a_watcher_cutoff_for_scans_only() {
+        let (_temp, _root, db) = scan_fixture("stop_status");
+        let cases: [(&str, &str, bool); 4] = [
+            ("idle", "idle", false),
+            ("scan", "idle", true),
+            ("repair", "watching", false),
+            ("edit", "watching", false),
+        ];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for (case, after, cutoff) in cases {
+            let flags = ScanFlags::default();
+            db.lock().unwrap().execute("UPDATE libraries SET status='watching' WHERE id='lib'", []).unwrap();
+            let event = Instant::now();
+            let claim = match case {
+                "scan" => Some(flags.fresh("lib")),
+                "repair" => flags.try_claim("lib"),
+                "edit" => flags.claim_edit("lib", &|_| {}).ok(),
+                _ => None,
+            };
+            stop_library(&db, &flags, "lib", Instant::now());
+            if status(&db) != after {
+                failures.push(format!("{case}: status {}", status(&db)));
+            }
+            if let Some(claim) = claim {
+                if !claim.load(Ordering::SeqCst) {
+                    failures.push(format!("{case}: not stopped"));
+                }
+                flags.release("lib", &claim);
+            }
+            let dropped = matches!(flags.watcher_decision("lib", event, true), WatchDecision::Drop);
+            if dropped != cutoff {
+                failures.push(format!("{case}: earlier events dropped: {dropped}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    const REPAIR_STARTED: &str = r#"{"libId":"lib","models":1,"files":0,"done":false,"cancelled":false,"phase":"previews","changed":0}"#;
+
+    /// A library with one indexed model and a cached picture for it, which is missing from
+    /// disk when `lost`; `pending` is the marker that a picture repair is still due.
+    fn repair_fixture(test: &str, lost: bool, pending: bool) -> (TempRoot, Mutex<Connection>) {
+        let (temp, root, db) = scan_fixture(test);
+        tree(&root, &["M/m.stl"]);
+        scan(&db, &root, false).unwrap();
+        let cached = temp.0.join("cached.jpg");
+        if !lost {
+            fs::write(&cached, b"jpg").unwrap();
+        }
+        db.lock().unwrap().execute("UPDATE models SET thumb=?1", params![cached.to_string_lossy()]).unwrap();
+        if !pending {
+            db.lock().unwrap().execute("DELETE FROM settings WHERE key=?1", params![pending_key("lib")]).unwrap();
+        }
+        assert_eq!(has_pending(&db), pending);
+        (temp, db)
+    }
+
+    fn has_thumb(db: &Mutex<Connection>) -> bool {
+        db.lock().unwrap().query_row("SELECT thumb IS NOT NULL FROM models", [], |r| r.get(0)).unwrap()
+    }
+
+    fn idle(flags: &ScanFlags) -> bool {
+        flags.try_claim("lib").map(|claim| flags.release("lib", &claim)).is_some()
+    }
+
+    #[test]
+    fn a_repair_renders_only_what_is_pending_or_lost() {
+        // (case, picture lost, marker, set up, drive reachable, pictures saved)
+        // → (rendered, has a picture, marker, events)
+        type Row = (&'static str, bool, bool, &'static str, bool, bool, bool, bool, bool, Vec<String>);
+        let started = REPAIR_STARTED.to_string();
+        let finished = done(1, 1, false, "done", 0);
+        let changed = "dataset-changed".to_string();
+        let ran = || vec![started.clone(), finished.clone(), changed.clone()];
+        let rows: Vec<Row> = vec![
+            ("lost cache, no marker", true, false, "", true, true, true, false, false, [vec![changed.clone()], ran()].concat()),
+            ("marker", false, true, "", true, true, true, true, false, ran()),
+            ("nothing to do", false, false, "", true, true, false, true, false, vec![]),
+            ("previews off", true, true, "UPDATE libraries SET thumbs=0", true, true, false, true, true, vec![]),
+            ("library gone", true, true, "gone", true, true, false, true, true, vec![]),
+            ("unreachable", false, true, "", false, true, false, true, true, vec![]),
+            ("unreachable, lost cache", true, false, "", false, true, false, false, true, vec![changed.clone()]),
+            ("failed save", false, true, "", true, false, true, true, true, ran()),
+            ("a scan holds it", true, true, "busy", true, true, false, true, true, vec![]),
+        ];
+        assert_eq!(rows.len(), 9);
+        let mut failures = Vec::new();
+        for (n, (case, lost, pending, setup, reachable, saved, rendered, pictured, marker, expected)) in rows.into_iter().enumerate() {
+            let (_temp, db) = repair_fixture(&format!("repair_row_{n}"), lost, pending);
+            let flags = ScanFlags::default();
+            let scanning = (setup == "busy").then(|| flags.fresh("lib"));
+            let id = if setup == "gone" { "gone" } else { "lib" };
+            if setup.starts_with("UPDATE") {
+                db.lock().unwrap().execute(setup, []).unwrap();
+            }
+            let calls = Cell::new(0);
+            let (log, send) = recorder();
+            // Progress goes out while the claim map is held, and never with the database.
+            let events = |event| {
+                assert!(db.try_lock().is_ok(), "{case}: an event left with the database held");
+                if matches!(event, ScanEvent::Progress(_)) {
+                    assert!(flags.0.try_lock().is_err(), "{case}: progress left the claim map unlocked");
+                }
+                send(event)
+            };
+            repair_library(&db, id, &flags, &|_| reachable, &|_, _, _, _| {
+                calls.set(calls.get() + 1);
+                saved
+            }, &events);
+            let got = (calls.get() == 1, has_thumb(&db), has_pending(&db), log.borrow().clone());
+            if got != (rendered, pictured, marker, expected.clone()) {
+                failures.push(format!("{case}: got {got:?}, expected {:?}", (rendered, pictured, marker, expected)));
+            }
+            match scanning {
+                Some(scan) => {
+                    if idle(&flags) || scan.load(Ordering::SeqCst) {
+                        failures.push(format!("{case}: the scan lost its claim"));
+                    }
+                }
+                None => if !idle(&flags) { failures.push(format!("{case}: left claimed")) },
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_replaced_repair_writes_and_reports_nothing_more() {
+        // Where an edit takes over: just before a write, or while pictures render.
+        let points = [Some(Publish::LostThumbs), Some(Publish::Pending), Some(Publish::PendingDone), None];
+        let mut failures = Vec::new();
+        assert_eq!(points.len(), 4);
+        for (n, point) in points.into_iter().enumerate() {
+            let lost = point == Some(Publish::LostThumbs);
+            let (temp, db) = repair_fixture(&format!("replaced_repair_{n}"), lost, !lost);
+            let flags = std::rc::Rc::new(ScanFlags::default());
+            let log = Log::default();
+            let fired = std::rc::Rc::new(Cell::new(0));
+            let _hook = {
+                let (flags, log, fired) = (flags.clone(), log.clone(), fired.clone());
+                let path = temp.0.join("index.db");
+                before_each_write(move |write| {
+                    if Some(write) == point {
+                        fired.set(fired.get() + 1);
+                        if write == Publish::Pending {
+                            // The successor has finished the work: the marker must not come back.
+                            Connection::open(&path).unwrap()
+                                .execute("DELETE FROM settings WHERE key=?1", params![pending_key("lib")])
+                                .unwrap();
+                        }
+                        flags.claim_edit("lib", &sink(&log)).unwrap();
+                    }
+                })
+            };
+            repair_library(&db, "lib", &flags, &|_| true, &|_, _, _, events| {
+                if point.is_none() {
+                    fired.set(fired.get() + 1);
+                    flags.claim_edit("lib", &sink(&log)).unwrap();
+                    emit_progress(events, "lib", 0, 24, false, false, "previews", 0);
+                }
+                true
+            }, &sink(&log));
+
+            let expected_log: Vec<&str> = match point {
+                Some(Publish::LostThumbs) => vec![CLOSED_REPAIR],
+                _ => vec![REPAIR_STARTED, CLOSED_REPAIR, "dataset-changed"],
+            };
+            if fired.get() != 1 {
+                failures.push(format!("{point:?}: taken over {} times", fired.get()));
+            }
+            if *log.borrow() != expected_log {
+                failures.push(format!("{point:?}: events {:?}", log.borrow()));
+            }
+            let (pictured, marker) = (has_thumb(&db), has_pending(&db));
+            let expected_marker = matches!(point, Some(Publish::PendingDone) | None);
+            if !pictured || marker != expected_marker {
+                failures.push(format!("{point:?}: picture {pictured}, marker {marker}"));
+            }
+            if flags.claim_edit("lib", &|_| {}).err() != Some(EditRefusal::Editing) {
+                failures.push(format!("{point:?}: the edit lost its claim"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_stopped_repair_still_closes_its_indicator() {
+        let (_temp, db) = repair_fixture("stopped_repair", false, true);
+        let flags = ScanFlags::default();
+        let (log, events) = recorder();
+        let event = Instant::now();
+        repair_library(&db, "lib", &flags, &|_| true, &|_, _, _, _| {
+            flags.cancel("lib", Some(Instant::now()));
+            true
+        }, &events);
+        assert_eq!(*log.borrow(), [REPAIR_STARTED.to_string(), done(1, 1, true, "done", 0), "dataset-changed".to_string()]);
+        assert!(has_pending(&db), "a stopped repair is still due");
+        assert!(matches!(flags.watcher_decision("lib", event, true), WatchDecision::Claimed(_)));
+    }
+
+    #[test]
+    fn a_repair_that_panics_leaves_the_library_free() {
+        // (case, what takes the repair over before its renderer panics)
+        let cases = ["nothing", "stop", "edit", "scan"];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for case in cases {
+            let (_temp, db) = repair_fixture(&format!("panicking_repair_{case}"), false, true);
+            let flags = ScanFlags::default();
+            let (log, events) = recorder();
+            let successor = std::cell::RefCell::new(None);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                repair_library(&db, "lib", &flags, &|_| true, &|_, _, _, _| {
+                    *successor.borrow_mut() = match case {
+                        "stop" => {
+                            flags.cancel("lib", Some(Instant::now()));
+                            None
+                        }
+                        "edit" => flags.claim_edit("lib", &sink(&log)).ok(),
+                        "scan" => Some(flags.fresh("lib")),
+                        _ => None,
+                    };
+                    panic!("renderer")
+                }, &events);
+            }));
+            assert!(outcome.is_err(), "{case}: no panic");
+
+            let closing = match case {
+                "edit" => Some(CLOSED_REPAIR.to_string()),
+                "scan" => None,
+                _ => Some(done(1, 1, false, "done", 0)),
+            };
+            let expected: Vec<String> = std::iter::once(REPAIR_STARTED.to_string()).chain(closing).collect();
+            if *log.borrow() != expected {
+                failures.push(format!("{case}: events {:?}", log.borrow()));
+            }
+            match successor.borrow().as_ref() {
+                // The successor keeps its claim.
+                Some(claim) => {
+                    if claim.load(Ordering::SeqCst) || idle(&flags) {
+                        failures.push(format!("{case}: the successor lost its claim"));
+                    }
+                }
+                None => {
+                    if !idle(&flags) {
+                        failures.push(format!("{case}: still claimed"));
+                    }
+                }
+            }
+            if !has_pending(&db) {
+                failures.push(format!("{case}: the repair is no longer due"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A panic while an event is sent happens with the claim map held, which poisons it;
+    /// a second panic while the first unwinds would abort the whole test run.
+    #[test]
+    fn a_repair_whose_events_panic_still_frees_the_library() {
+        // (case, whether the closing event panics too)
+        let cases = [("progress panics", false), ("closing panics too", true)];
+        assert_eq!(cases.len(), 2);
+        let mut failures = Vec::new();
+        for (n, (case, again)) in cases.into_iter().enumerate() {
+            let (_temp, db) = repair_fixture(&format!("panicking_events_{n}"), false, true);
+            let flags = ScanFlags::default();
+            let (log, send) = recorder();
+            let sent = Cell::new(0);
+            let events = |event| {
+                if matches!(event, ScanEvent::Progress(_)) {
+                    sent.set(sent.get() + 1);
+                    // The first opens the indicator, the second comes from the renderer.
+                    if sent.get() == 2 || (again && sent.get() > 2) {
+                        panic!("window");
+                    }
+                }
+                send(event)
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                repair_library(&db, "lib", &flags, &|_| true, &|_, _, _, events| {
+                    emit_progress(events, "lib", 0, 24, false, false, "previews", 0);
+                    true
+                }, &events);
+            }));
+            assert!(outcome.is_err(), "{case}: no panic");
+
+            let mut expected = vec![REPAIR_STARTED.to_string()];
+            if !again {
+                expected.push(done(1, 1, false, "done", 0));
+            }
+            if sent.get() != 3 || *log.borrow() != expected {
+                failures.push(format!("{case}: {} sent, events {:?}", sent.get(), log.borrow()));
+            }
+            if !flags.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty() {
+                failures.push(format!("{case}: still claimed"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn picture_writes_reach_only_the_job_and_library_that_asked() {
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for write in [Publish::ImageThumb, Publish::EmbeddedThumb, Publish::StlThumb] {
+            // Just before the write, the model moves to another library, or the job is replaced.
+            for moved in [true, false] {
+                cases += 1;
+                let (temp, root, db) = scan_fixture(&format!("picture_write_{cases}"));
+                match write {
+                    Publish::ImageThumb => {
+                        tree(&root, &["M/m.3mf"]);
+                        fs::write(root.join("M/cover.png"), plate_png(4, 4)).unwrap();
+                    }
+                    Publish::EmbeddedThumb => write_plate_project(&root.join("M/m.3mf"), 0, false),
+                    _ => write_binary_stl(&root.join("M/m.stl")),
+                }
+                scan(&db, &root, false).unwrap();
+                db.lock().unwrap().execute(
+                    "INSERT INTO libraries (id,name,type,path,status,last) VALUES ('other','O','local','/o','idle','')",
+                    [],
+                ).unwrap();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let fired = std::rc::Rc::new(Cell::new(0));
+                let _hook = {
+                    let (cancel, fired, path) = (cancel.clone(), fired.clone(), temp.0.join("index.db"));
+                    before_each_write(move |at| {
+                        if at == write {
+                            fired.set(fired.get() + 1);
+                            if moved {
+                                Connection::open(&path).unwrap().execute("UPDATE models SET library_id='other'", []).unwrap();
+                            } else {
+                                cancel.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                };
+                generate_image_thumbs(&db, &temp.0.join("thumbs"), "lib", &cancel, &|_| {});
+                let pictured = has_thumb(&db);
+                if fired.get() != 1 || pictured {
+                    failures.push(format!("{write:?}, moved {moved}: {} writes, picture stored: {pictured}", fired.get()));
+                }
+            }
+        }
+        assert_eq!(cases, 6);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Directories whose modification time `collect_tree` is made to fail to read. Shared,
+    /// because it reads them on its own threads.
+    static UNTIMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn untimed(dir: &Path) -> bool {
+        UNTIMED.lock().unwrap().iter().any(|untimed| untimed == dir)
+    }
+
+    /// Entries that are removed while `collect_tree` walks: a file just before its details
+    /// are read, a folder once its parent has been listed and before it is listed itself.
+    static VANISHING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn before_details(path: &Path) {
+        if VANISHING.lock().unwrap().iter().any(|gone| gone == path) && path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    pub(super) fn after_listing(dir: &Path) {
+        for gone in VANISHING.lock().unwrap().iter() {
+            if gone.parent() == Some(dir) && gone.is_dir() {
+                fs::remove_dir_all(gone).unwrap();
+            }
+        }
+    }
+
+    fn walked(root: &Path) -> (Vec<String>, WalkReport) {
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let sink = found.clone();
+        let base = root.to_path_buf();
+        let report = collect_tree(root, Arc::new(AtomicBool::new(false)), 4, Arc::new(move |dir, files, mtime| {
+            let dir = dir.strip_prefix(&base).unwrap_or(&dir).to_string_lossy().into_owned();
+            let timed = if mtime > 0 { "" } else { " untimed" };
+            sink.lock().unwrap().push(format!("{dir}: {}{timed}", files.len()));
+        }));
+        let mut found = found.lock().unwrap().clone();
+        found.sort();
+        (found, report)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_reports_what_it_could_not_read() {
+        use std::io::ErrorKind::{NotFound, Other, PermissionDenied};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        // (case, root below the fixture, directory whose mode is taken away and that mode,
+        //  directories walked, unreadable paths, errors as (path, kind); "" is the root)
+        type Row = (&'static str, &'static str, Option<(&'static str, u32)>, &'static [&'static str], &'static [&'static str], Vec<(&'static str, std::io::ErrorKind)>);
+        const WHOLE: [&str; 3] = [": 1", "listed: 2", "locked: 1"];
+        let rows: Vec<Row> = vec![
+            ("read whole", "", None, &WHOLE, &[], vec![]),
+            ("folder that can't be listed", "", Some(("locked", 0o000)), &[": 1", "listed: 2"], &["locked"], vec![]),
+            ("entries that can't be read", "", Some(("listed", 0o444)), &[": 1", "locked: 1"], &["listed/b.stl", "listed/c.stl"], vec![]),
+            ("root that can't be listed", "", Some(("", 0o000)), &[], &[], vec![("", PermissionDenied)]),
+            ("missing root", "gone", None, &[], &[], vec![("", NotFound)]),
+            ("root that is a file", "a.stl", None, &[], &[], vec![("", Other)]),
+            ("linked root", "../link", None, &WHOLE, &[], vec![]),
+        ];
+        assert_eq!(rows.len(), 7);
+        let mut failures = Vec::new();
+        for (n, (case, below, taken, dirs, unreadable, errors)) in rows.into_iter().enumerate() {
+            let (temp, root, _db) = scan_fixture(&format!("walk_report_{n}"));
+            tree(&root, &["a.stl", "listed/b.stl", "listed/c.stl", "locked/d.stl"]);
+            symlink(&root, temp.0.join("link")).unwrap();
+            let walk_root = if below.is_empty() { root.clone() } else if below == "../link" { temp.0.join("link") } else { root.join(below) };
+            let locked = taken.map(|(rel, bits)| {
+                let path = if rel.is_empty() { root.clone() } else { root.join(rel) };
+                mode(&path, bits);
+                path
+            });
+            // Permissions don't stop the superuser, so these rows would prove nothing.
+            let superuser = taken.is_some() && {
+                let probe = temp.0.join("probe");
+                fs::create_dir(&probe).unwrap();
+                mode(&probe, 0o000);
+                let listed = fs::read_dir(&probe).is_ok();
+                mode(&probe, 0o755);
+                listed
+            };
+            let (found, report) = walked(&walk_root);
+            if let Some(path) = &locked {
+                mode(path, 0o755);
+            }
+            if superuser {
+                eprintln!("skipped, running as superuser: {case}");
+                continue;
+            }
+            let mut got_unreadable = report.unreadable.clone();
+            got_unreadable.sort();
+            let want_unreadable: Vec<PathBuf> = unreadable.iter().map(|rel| walk_root.join(rel)).collect();
+            let want_errors: Vec<WalkError> = errors.iter().map(|(_, kind)| WalkError { path: Some(walk_root.clone()), kind: *kind }).collect();
+            // A root that is a file is walked as its parent's only entry.
+            let dirs_match = below == "a.stl" || found == dirs;
+            if !dirs_match || got_unreadable != want_unreadable || report.errors != want_errors {
+                failures.push(format!("{case}: walked {found:?}, unreadable {got_unreadable:?}, errors {:?}", report.errors));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_walk_reports_an_untimed_folder_and_a_listing_that_broke_off() {
+        use std::io::ErrorKind::{NotFound, Other, PermissionDenied};
+        let (_temp, root, _db) = scan_fixture("walk_untimed");
+        tree(&root, &["a.stl", "M/b.stl"]);
+        UNTIMED.lock().unwrap().push(root.join("M"));
+        let (found, report) = walked(&root);
+        // A scan goes on with a time of zero, as before.
+        assert_eq!(found, [": 1", "M: 1 untimed"]);
+        assert_eq!(report.errors, [WalkError { path: Some(root.join("M")), kind: PermissionDenied }]);
+        assert!(report.unreadable.is_empty());
+
+        let mut report = WalkReport::default();
+        report.note(&root, None, Other);
+        report.note(&root, Some(&root.join("vanished")), NotFound);
+        report.note(&root, Some(&root.join("denied")), PermissionDenied);
+        assert_eq!(report.errors, [WalkError { path: None, kind: Other }]);
+        // The walk had both names, so neither counts as absent.
+        assert_eq!(report.unreadable, [root.join("vanished"), root.join("denied")]);
+    }
+
+    #[test]
+    fn a_walk_reports_what_vanished_after_it_was_named() {
+        // (case, what is removed during the walk, directories walked)
+        let cases: [(&str, &str, &[&str]); 2] = [
+            ("entry gone before its details are read", "M/gone.stl", &[": 1", "M/Sub: 1", "M: 1"]),
+            ("folder gone before it is listed", "M/Sub", &[": 1", "M: 2"]),
+        ];
+        assert_eq!(cases.len(), 2);
+        let mut failures = Vec::new();
+        for (n, (case, gone, dirs)) in cases.into_iter().enumerate() {
+            let (_temp, root, _db) = scan_fixture(&format!("walk_vanished_{n}"));
+            tree(&root, &["a.stl", "M/b.stl", "M/gone.stl", "M/Sub/c.stl"]);
+            VANISHING.lock().unwrap().push(root.join(gone));
+            let (found, report) = walked(&root);
+            assert!(!root.join(gone).exists(), "{case}: nothing was removed");
+            if found != dirs || report.unreadable != [root.join(gone)] || !report.errors.is_empty() {
+                failures.push(format!("{case}: walked {found:?}, unreadable {:?}, errors {:?}", report.unreadable, report.errors));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn split_choices_table_is_added_on_upgrade_and_kept() {
+        let (temp, _root, db) = scan_fixture("split_table");
+        let path = temp.0.join("index.db");
+        // As a database written before the table existed.
+        db.lock().unwrap().execute_batch("DROP TABLE IF EXISTS split_folders").unwrap();
+        drop(db);
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('lib', 'Pack')", []).unwrap();
+        assert!(conn.execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('lib', 'Pack')", []).is_err());
+        drop(conn);
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute("DELETE FROM libraries WHERE id='lib'", []).unwrap();
+        let kept: String = conn.query_row("SELECT rel_path FROM split_folders WHERE library_id='lib'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "Pack", "a choice outlives its library row");
+    }
+
+    /// Paths whose details the look for a chosen folder is made to fail to read.
+    static UNSTATABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn unstatable(path: &Path) -> bool {
+        UNSTATABLE.lock().unwrap().iter().any(|failing| failing == path)
+    }
+
+    /// Folders whose walk, made by an edit, loses a listing without naming an entry.
+    static BROKEN_WALKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    /// Folders whose walk, made by an edit, fails outright.
+    static FAILING_WALKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn during_edit_walk(dir: &Path) {
+        let fails = FAILING_WALKS.lock().unwrap().iter().any(|failing| failing == dir);
+        assert!(!fails, "walk");
+    }
+
+    pub(super) fn after_edit_walk(dir: &Path, mut report: WalkReport) -> WalkReport {
+        if BROKEN_WALKS.lock().unwrap().iter().any(|broken| broken == dir) {
+            report.errors.push(WalkError { path: None, kind: std::io::ErrorKind::Other });
+        }
+        report
+    }
+
+    thread_local! {
+        static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by an edit that holds the database and has seen that it still owns the library.
+    pub(super) fn after_edit_check() {
+        AFTER_CHECK.with(|hook| if let Some(hook) = hook.borrow_mut().as_mut() { hook() });
+    }
+
+    struct Checked;
+    impl Drop for Checked {
+        fn drop(&mut self) { AFTER_CHECK.with(|hook| *hook.borrow_mut() = None); }
+    }
+
+    fn after_each_check(hook: impl FnMut() + 'static) -> Checked {
+        AFTER_CHECK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Checked
+    }
+
+    /// A database an edit is watched against, and at each step reached whether it was free.
+    type Watch = (Arc<Mutex<Connection>>, Vec<(&'static str, bool)>);
+
+    thread_local! {
+        static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by an edit at the steps it must take without holding the database.
+    pub(super) fn edit_step(step: &'static str) {
+        WATCH.with(|watch| {
+            if let Some((db, seen)) = watch.borrow_mut().as_mut() {
+                seen.push((step, db.try_lock().is_ok()));
+            }
+        });
+    }
+
+    struct Watching;
+    impl Watching {
+        /// The steps reached since the last call.
+        fn take(&self) -> Vec<(&'static str, bool)> {
+            WATCH.with(|watch| watch.borrow_mut().as_mut().map_or_else(Vec::new, |(_, seen)| std::mem::take(seen)))
+        }
+    }
+    impl Drop for Watching {
+        fn drop(&mut self) { WATCH.with(|watch| *watch.borrow_mut() = None); }
+    }
+
+    /// Watch `db` through the edits made on this thread while the result lives.
+    fn watch(db: Arc<Mutex<Connection>>) -> Watching {
+        WATCH.with(|watch| *watch.borrow_mut() = Some((db, Vec::new())));
+        Watching
+    }
+
+    // ── split and regroup ────────────────────────────────────────────────────
+
+    /// A library on disk that has been scanned once.
+    fn indexed(test: &str, files: &[&str]) -> (TempRoot, PathBuf, Mutex<Connection>) {
+        let (temp, root, db) = scan_fixture(test);
+        tree(&root, files);
+        scan(&db, &root, false).unwrap();
+        (temp, root, db)
+    }
+
+    /// The id of the folder model at `rel`.
+    fn folder_id(root: &Path, rel: &str) -> String {
+        ModelKey { dir: &folder_path(root, rel).unwrap(), stem: None }.id()
+    }
+
+    /// The id of the file model for `stem` in the split folder at `rel`.
+    fn file_model_id(root: &Path, rel: &str, stem: &str) -> String {
+        ModelKey { dir: &folder_path(root, rel).unwrap(), stem: Some(stem) }.id()
+    }
+
+    /// An edit with nothing else going on.
+    fn edit(db: &Mutex<Connection>, what: FolderEdit) -> Result<SplitChange, &'static str> {
+        edit_folder(db, &ScanFlags::default(), "lib", what, &|_| {}, &|| {})
+    }
+
+    fn split(db: &Mutex<Connection>, root: &Path, rel: &str) -> Result<SplitChange, &'static str> {
+        edit(db, FolderEdit::Split(&folder_id(root, rel)))
+    }
+
+    fn regroup(db: &Mutex<Connection>, rel: &str) -> Result<SplitChange, &'static str> {
+        edit(db, FolderEdit::Regroup(rel))
+    }
+
+    fn changed(rel: &str, models: u32, model_id: Option<String>) -> SplitChange {
+        SplitChange { lib: "lib".into(), rel: rel.into(), outcome: "done", models, model_id }
+    }
+
+    fn forgotten(rel: &str) -> SplitChange {
+        SplitChange { lib: "lib".into(), rel: rel.into(), outcome: "forgotten", models: 0, model_id: None }
+    }
+
+    /// Every row of every table, the search rows included.
+    fn everything(db: &Mutex<Connection>) -> Vec<String> {
+        let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'search_fts_%' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(tables.len() >= 11, "{tables:?}");
+        let mut out = Vec::new();
+        for table in tables {
+            let mut st = conn.prepare(&format!("SELECT rowid, * FROM {table} ORDER BY rowid")).unwrap();
+            let width = st.column_count();
+            let rows = st
+                .query_map([], |r| {
+                    (0..width).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            for row in rows {
+                out.push(format!("{table}: {:?}", row.unwrap()));
+            }
+        }
+        out
+    }
+
+    fn chosen(db: &Mutex<Connection>) -> Vec<String> {
+        let conn = db.lock().unwrap();
+        let mut st = conn.prepare("SELECT rel_path FROM split_folders WHERE library_id='lib' ORDER BY rel_path").unwrap();
+        let rows = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        rows
+    }
+
+    /// The index as it would be in any database: rows without their row numbers, and each
+    /// search row with what it points at.
+    fn portable(db: &Mutex<Connection>) -> Vec<String> {
+        let conn = db.lock().unwrap();
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT * FROM models",
+            "SELECT model_id, name, type, size, path, is_part, geometry, color FROM files",
+            "SELECT * FROM tags",
+            "SELECT * FROM names WHERE (kind='creator' AND id IN (SELECT creator FROM models)) OR (kind='collection' AND id IN (SELECT collection FROM models))",
+            "SELECT s.kind, f.model_id, f.path, s.text FROM search_fts s JOIN files f ON s.kind='file' AND f.id=s.ref_id",
+            "SELECT s.kind, m.id, s.text FROM search_fts s JOIN models m ON s.kind='folder' AND m.id=s.ref_id",
+            "SELECT COUNT(*) FROM search_fts",
+            "SELECT * FROM split_folders",
+        ] {
+            let mut st = conn.prepare(sql).unwrap();
+            let width = st.column_count();
+            let rows = st
+                .query_map([], |r| {
+                    (0..width).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            let mut rows: Vec<String> = rows.map(|row| format!("{sql}: {:?}", row.unwrap())).collect();
+            rows.sort();
+            out.append(&mut rows);
+        }
+        out
+    }
+
+    /// Every search row as kind, typed id and text, sorted.
+    fn search_rows(conn: &Connection) -> Vec<String> {
+        let mut statement = conn.prepare("SELECT kind, ref_id, text FROM search_fts").unwrap();
+        let mut rows: Vec<String> = statement
+            .query_map([], |r| {
+                Ok(format!("{} {:?} {}", r.get::<_, String>(0)?, r.get::<_, rusqlite::types::Value>(1)?, r.get::<_, String>(2)?))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// What is wrong with the search rows: every live file and model has exactly one, under
+    /// its own type of value, and no row is left over.
+    fn search_faults(db: &Mutex<Connection>) -> Vec<String> {
+        let conn = db.lock().unwrap();
+        let list = |sql: &str| -> Vec<String> {
+            let mut st = conn.prepare(sql).unwrap();
+            let mut rows: Vec<String> = st
+                .query_map([], |r| {
+                    Ok(format!("{:?} {:?}", r.get::<_, rusqlite::types::Value>(0)?, r.get::<_, rusqlite::types::Value>(1)?))
+                })
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            rows.sort();
+            rows
+        };
+        let want = list("SELECT 'file', id FROM files UNION ALL SELECT 'folder', id FROM models");
+        let got = list("SELECT kind, ref_id FROM search_fts");
+        if want == got {
+            return Vec::new();
+        }
+        vec![format!("search rows: {} for {} live rows. missing {:?}, extra {:?}", got.len(), want.len(),
+            want.iter().filter(|row| !got.contains(row)).collect::<Vec<_>>(),
+            got.iter().filter(|row| !want.contains(row)).collect::<Vec<_>>())]
+    }
+
+    /// The index a forced scan writes for this library with these choices.
+    fn forced(temp: &TempRoot, root: &Path, rels: &[&str]) -> Vec<String> {
+        let path = temp.0.join("forced.db");
+        let _ = fs::remove_file(&path);
+        let db = library_db(&path, root);
+        for rel in rels {
+            choose(&db, rel);
+        }
+        scan(&db, root, true).unwrap();
+        portable(&db)
+    }
+
+    #[test]
+    fn a_split_or_regroup_writes_what_a_forced_scan_writes() {
+        let cases: [(&str, &str, &[&str], u32); 2] = [
+            ("nested", "Creator/Series", &[
+                "Creator/Series/cover.jpg",
+                "Creator/Series/Hook_supported.stl",
+                "Creator/Series/Hook_supported.3mf",
+                "Creator/Series/notes.txt",
+                "Creator/Series/Scene.blend",
+                "Creator/Series/Dragon PLA/STLs/body.stl",
+                "Creator/Series/Dragon PLA/render.png",
+                "Creator/Series/STL/part.stl",
+                "Creator/Series/Set/Tiles/a.stl",
+                "Creator/Series/Set/Tiles/b.obj",
+                "Creator/Other/o.stl",
+            ], 5),
+            ("the library root", "", &["cover.jpg", "Hook.stl", "Hook.jpg", "Arms/left.stl", "Arms/right.stl"], 2),
+        ];
+        assert_eq!(cases.len(), 2);
+        let mut failures = Vec::new();
+        for (n, (case, rel, files, members)) in cases.into_iter().enumerate() {
+            let (temp, root, db) = indexed(&format!("parity_{n}"), files);
+            let whole = portable(&db);
+
+            let done = split(&db, &root, rel);
+            if done != Ok(changed(rel, members, None)) {
+                failures.push(format!("{case}: split returned {done:?}"));
+                continue;
+            }
+            let (want, got) = (forced(&temp, &root, &[rel]), portable(&db));
+            if got != want {
+                failures.push(format!("{case}: after split. missing {:#?} extra {:#?}",
+                    want.iter().filter(|row| !got.contains(row)).collect::<Vec<_>>(),
+                    got.iter().filter(|row| !want.contains(row)).collect::<Vec<_>>()));
+            }
+            if !has_pending(&db) {
+                failures.push(format!("{case}: no pictures pending"));
+            }
+
+            let done = regroup(&db, rel);
+            if done != Ok(changed(rel, 1, Some(folder_id(&root, rel)))) {
+                failures.push(format!("{case}: regroup returned {done:?}"));
+                continue;
+            }
+            let (want, got) = (forced(&temp, &root, &[]), portable(&db));
+            if got != want || got != whole {
+                failures.push(format!("{case}: after regroup. missing {:#?} extra {:#?}",
+                    want.iter().filter(|row| !got.contains(row)).collect::<Vec<_>>(),
+                    got.iter().filter(|row| !want.contains(row)).collect::<Vec<_>>()));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Permissions don't stop the superuser, so rows that take them away would prove nothing.
+    #[cfg(unix)]
+    fn superuser(temp: &TempRoot) -> bool {
+        let probe = temp.0.join("probe");
+        fs::create_dir(&probe).unwrap();
+        set_mode(&probe, 0o000);
+        let listed = fs::read_dir(&probe).is_ok();
+        set_mode(&probe, 0o755);
+        fs::remove_dir(&probe).unwrap();
+        listed
+    }
+
+    /// Makes a failure in the library for one row; returns what to give its mode back to.
+    type Break = fn(&TempRoot, &Path) -> Vec<PathBuf>;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_whole_is_left_as_it_is() {
+        const FILES: [&str; 7] = [
+            "Top/Pack/cover.jpg", "Top/Pack/Hook.stl", "Top/Pack/A/a.stl", "Top/Pack/B/deep/b.stl", "Top/other.txt", "Keep/k.stl",
+            "Top/Pack/A/renders/r.png",
+        ];
+        const F: &str = "Top/Pack";
+        // (case, what goes wrong, whether permissions are what stops the reading)
+        let cases: [(&str, Break, bool); 17] = [
+            ("indexed pictures that can't be listed", |_, root| {
+                set_mode(&root.join(F).join("A/renders"), 0o000);
+                vec![root.join(F).join("A/renders")]
+            }, true),
+            ("empty mount", |temp, root| {
+                fs::rename(root, temp.0.join("away")).unwrap();
+                fs::create_dir(root).unwrap();
+                vec![]
+            }, false),
+            ("no mount", |temp, root| {
+                fs::rename(root, temp.0.join("away")).unwrap();
+                vec![]
+            }, false),
+            ("folder that can't be listed", |_, root| {
+                set_mode(&root.join(F), 0o000);
+                vec![root.join(F)]
+            }, true),
+            ("folder whose details can't be read", |_, root| {
+                UNSTATABLE.lock().unwrap().push(root.join(F));
+                vec![]
+            }, false),
+            ("folder with files and no readable time", |_, root| {
+                UNTIMED.lock().unwrap().push(root.join(F).join("A"));
+                vec![]
+            }, false),
+            ("listing that broke off", |_, root| {
+                BROKEN_WALKS.lock().unwrap().push(root.join(F));
+                vec![]
+            }, false),
+            ("walk that failed", |_, root| {
+                FAILING_WALKS.lock().unwrap().push(root.join(F));
+                vec![]
+            }, false),
+            ("a file where the folder was", |temp, root| {
+                fs::rename(root.join(F), temp.0.join("away")).unwrap();
+                fs::write(root.join(F), b"x").unwrap();
+                vec![]
+            }, false),
+            ("indexed folder that can't be listed", |_, root| {
+                set_mode(&root.join(F).join("A"), 0o000);
+                vec![root.join(F).join("A")]
+            }, true),
+            ("indexed file whose details can't be read", |_, root| {
+                set_mode(&root.join(F).join("A"), 0o444);
+                vec![root.join(F).join("A")]
+            }, true),
+            ("folder above indexed files whose details can't be read", |_, root| {
+                set_mode(&root.join(F).join("B"), 0o444);
+                vec![root.join(F).join("B")]
+            }, true),
+            ("missing, under a folder that can't be listed", |temp, root| {
+                fs::rename(root.join(F), temp.0.join("away")).unwrap();
+                set_mode(&root.join("Top"), 0o111);
+                vec![root.join("Top")]
+            }, true),
+            ("empty, under a folder that can't be listed", |temp, root| {
+                fs::rename(root.join(F), temp.0.join("away")).unwrap();
+                fs::create_dir(root.join(F)).unwrap();
+                set_mode(&root.join("Top"), 0o111);
+                vec![root.join("Top")]
+            }, true),
+            ("a root that can't be listed", |_, root| {
+                set_mode(root, 0o111);
+                vec![root.to_path_buf()]
+            }, true),
+            ("indexed file that vanishes during the walk", |_, root| {
+                VANISHING.lock().unwrap().push(root.join(F).join("A/a.stl"));
+                vec![]
+            }, false),
+            ("indexed folder that vanishes during the walk", |_, root| {
+                VANISHING.lock().unwrap().push(root.join(F).join("B"));
+                vec![]
+            }, false),
+        ];
+        assert_eq!(cases.len(), 17);
+        let mut failures = Vec::new();
+        for (n, (case, broken, permissions)) in cases.into_iter().enumerate() {
+            for splitting in [true, false] {
+                let (temp, root, db) = indexed(&format!("unreadable_{n}_{splitting}"), &FILES);
+                if !splitting {
+                    split(&db, &root, F).unwrap();
+                }
+                if permissions && superuser(&temp) {
+                    eprintln!("skipped, running as superuser: {case}");
+                    continue;
+                }
+                // A root that can't be listed, or an empty one, matters only where the
+                // folder has nothing to show for itself.
+                if case == "a root that can't be listed" {
+                    fs::rename(root.join(F), temp.0.join("gone")).unwrap();
+                }
+                let restore = broken(&temp, &root);
+                let before = everything(&db);
+                let got = if splitting { split(&db, &root, F) } else { regroup(&db, F) };
+                for path in restore {
+                    set_mode(&path, 0o755);
+                }
+                if got != Err(FOLDER_UNREADABLE) || everything(&db) != before {
+                    failures.push(format!("{case}, splitting {splitting}: {got:?}, unchanged {}", everything(&db) == before));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_non_utf8_paths_are_compared_as_indexed() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        const F: &str = "Top/Pack";
+        let cases = ["indexed folder", "indexed file", "indexed deep folder", "new folder"];
+        let mut failures = Vec::new();
+        for (n, case) in cases.into_iter().enumerate() {
+            for splitting in [true, false] {
+                let (temp, root, db) = scan_fixture(&format!("non_utf8_{n}_{splitting}"));
+                assert!(!superuser(&temp), "this test needs a user that permissions stop");
+                tree(&root, &["Top/Pack/cover.jpg", "Top/Pack/Hook.stl", "Top/Pack/A/a.stl", "Top/Pack/B/b.stl"]);
+                let cafe = root.join(F).join(OsStr::from_bytes(b"Caf\xe9"));
+                let file = root.join(F).join("FileOnly").join(OsStr::from_bytes(b"caf\xe9.stl"));
+                let target = match n {
+                    0 => cafe.join("piece.stl"),
+                    1 => file.clone(),
+                    2 => cafe.join("deep/piece.stl"),
+                    _ => cafe.join("piece.stl"),
+                };
+                if n != 3 {
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(&target, b"x").unwrap();
+                }
+                scan(&db, &root, false).unwrap();
+                if !splitting {
+                    split(&db, &root, F).unwrap();
+                }
+                let stored = target.to_string_lossy().into_owned();
+                assert!(stored.contains('\u{fffd}'));
+                let present: bool = db.lock().unwrap().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE path=?1)", params![stored], |r| r.get(0),
+                ).unwrap();
+                assert_eq!(present, n != 3, "{case}, splitting {splitting}: indexed path");
+                if n == 3 {
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(&target, b"x").unwrap();
+                }
+                let locked = match n {
+                    0 | 3 => cafe,
+                    1 => file.parent().unwrap().to_path_buf(),
+                    _ => cafe.join("deep"),
+                };
+                set_mode(&locked, if n == 1 { 0o444 } else { 0o000 });
+                let before = everything(&db);
+                let got = if splitting { split(&db, &root, F) } else { regroup(&db, F) };
+                set_mode(&locked, 0o755);
+                let unchanged = everything(&db) == before;
+                let expected = if splitting { changed(F, 3, None) } else { changed(F, 1, Some(folder_id(&root, F))) };
+                if (n != 3 && (got != Err(FOLDER_UNREADABLE) || !unchanged))
+                    || (n == 3 && got != Ok(expected)) {
+                    failures.push(format!("{case}, splitting {splitting}: {got:?}, unchanged {unchanged}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn something_unreadable_that_is_not_indexed_is_left_out() {
+        const F: &str = "Pack";
+        const FILES: [&str; 4] = ["Pack/cover.jpg", "Pack/Hook.stl", "Pack/A/a.stl", "PackB/b.stl"];
+        let cases: [(&str, &str, u32); 4] = [
+            ("a new folder that can't be listed", "Pack/New", 0o000),
+            ("a new entry whose details can't be read", "Pack/New", 0o444),
+            // Their names begin like indexed ones without holding them.
+            ("a folder named like the start of an indexed one", "Pack/Hook", 0o000),
+            ("a folder named like the start of an indexed folder", "Pack/A.old", 0o000),
+        ];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for (n, (case, locked, mode)) in cases.into_iter().enumerate() {
+            let (temp, root, db) = indexed(&format!("unindexed_{n}"), &FILES);
+            assert!(!superuser(&temp), "this test needs a user that permissions stop");
+            // A file and a folder inside, so that without details it fails for both.
+            fs::create_dir_all(root.join(locked).join("sub")).unwrap();
+            fs::write(root.join(locked).join("x.txt"), b"x").unwrap();
+            fs::write(root.join(locked).join("sub/y.txt"), b"y").unwrap();
+            set_mode(&root.join(locked), mode);
+            let first = split(&db, &root, F);
+            let second = regroup(&db, F);
+            set_mode(&root.join(locked), 0o755);
+            if first != Ok(changed(F, 2, None)) || second != Ok(changed(F, 1, Some(folder_id(&root, F)))) {
+                failures.push(format!("{case}: {first:?}, {second:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_is_compared_by_whole_names() {
+        // `A` is empty as far as the index knows; `AB` beside it is not.
+        let (temp, root, db) = indexed("whole_names", &["Pack/cover.jpg", "Pack/AB/a.stl", "Pack/AC/c.stl"]);
+        assert!(!superuser(&temp), "this test needs a user that permissions stop");
+        fs::create_dir(root.join("Pack/A")).unwrap();
+        set_mode(&root.join("Pack/A"), 0o000);
+        let got = split(&db, &root, "Pack");
+        set_mode(&root.join("Pack/A"), 0o755);
+        assert_eq!(got, Ok(changed("Pack", 2, None)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_files_that_cannot_be_read_keep_a_split_from_being_forgotten() {
+        // (case, whether a folder above holds the files as one model again)
+        let cases = [("nothing else to list", false), ("held by a folder above", true)];
+        assert_eq!(cases.len(), 2);
+        let mut failures = Vec::new();
+        for (n, (case, dormant)) in cases.into_iter().enumerate() {
+            let (temp, root, db) = indexed(&format!("no_forget_{n}"), &["Top/Pack/cover.jpg", "Top/Pack/A/a.stl", "Top/Pack/B/b.stl"]);
+            assert!(!superuser(&temp), "this test needs a user that permissions stop");
+            split(&db, &root, "Top/Pack").unwrap();
+            if dormant {
+                tree(&root, &["Top/cover.jpg"]);
+                scan(&db, &root, false).unwrap();
+            }
+            // Every model file below the folder is out of reach, so none is seen.
+            let locked = [root.join("Top/Pack/A"), root.join("Top/Pack/B")];
+            locked.iter().for_each(|path| set_mode(path, 0o000));
+            let before = everything(&db);
+            let got = regroup(&db, "Top/Pack");
+            locked.iter().for_each(|path| set_mode(path, 0o755));
+            if got != Err(FOLDER_UNREADABLE) || everything(&db) != before {
+                failures.push(format!("{case}: {got:?}, unchanged {}", everything(&db) == before));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn every_unreadable_path_is_compared_with_the_index() {
+        let (_temp, root, db) = indexed("every_path", &["Pack/A/a.stl"]);
+        let conn = db.lock().unwrap();
+        let at = |rel: &str| folder_path(&root, rel).unwrap();
+        // The indexed one is neither first nor last.
+        assert!(indexed_below(&conn, "lib", &[at("Pack/New"), at("Pack/A"), at("Pack/Other")]).unwrap());
+        assert!(!indexed_below(&conn, "lib", &[at("Pack/New"), at("Pack/Other")]).unwrap());
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_or_holds_too_little_is_not_split() {
+        // (case, what is left of the folder, the message)
+        type Left = &'static [&'static str];
+        let cases: [(&str, Option<Left>, &str); 6] = [
+            ("gone", None, INDEX_CHANGED),
+            ("empty", Some(&[]), TOO_FEW_MODELS),
+            ("pictures only", Some(&["cover.jpg", "A/a.png"]), TOO_FEW_MODELS),
+            ("one model", Some(&["cover.jpg", "A/a.stl"]), TOO_FEW_MODELS),
+            ("one file model", Some(&["cover.jpg", "Hook.stl", "Hook.3mf"]), TOO_FEW_MODELS),
+            ("nothing a model is made of", Some(&["notes.txt"]), TOO_FEW_MODELS),
+        ];
+        assert_eq!(cases.len(), 6);
+        let mut failures = Vec::new();
+        for (n, (case, left, message)) in cases.into_iter().enumerate() {
+            let (temp, root, db) = indexed(&format!("too_little_{n}"), &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl", "Keep/k.stl"]);
+            fs::rename(root.join("Pack"), temp.0.join("away")).unwrap();
+            if let Some(files) = left {
+                fs::create_dir(root.join("Pack")).unwrap();
+                tree(&root.join("Pack"), files);
+            }
+            let before = everything(&db);
+            let got = split(&db, &root, "Pack");
+            if got != Err(message) || everything(&db) != before {
+                failures.push(format!("{case}: {got:?}, unchanged {}", everything(&db) == before));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_split_of_a_folder_that_is_gone_is_forgotten_and_nothing_else() {
+        // (case, what is left of the folder, whether a folder above is listed whole)
+        type Left = &'static [&'static str];
+        let cases: [(&str, Option<Left>, bool); 7] = [
+            ("gone", None, false),
+            ("empty", Some(&[]), false),
+            ("pictures only", Some(&["cover.jpg", "A/a.png"]), false),
+            ("dormant and gone", None, true),
+            ("dormant and empty", Some(&[]), true),
+            ("dormant and whole", Some(&["cover.jpg", "A/a.stl", "B/b.stl"]), true),
+            ("its parent gone too", None, false),
+        ];
+        assert_eq!(cases.len(), 7);
+        let mut failures = Vec::new();
+        for (n, (case, left, dormant)) in cases.into_iter().enumerate() {
+            let (temp, root, db) = indexed(&format!("forget_{n}"), &["Top/Pack/cover.jpg", "Top/Pack/A/a.stl", "Top/Pack/B/b.stl", "Keep/k.stl"]);
+            split(&db, &root, "Top/Pack").unwrap();
+            // Choices inside it go with it; one beside it that shares its first letters stays.
+            choose(&db, "Top/Pack/A");
+            choose(&db, "Top/PackB");
+            if dormant {
+                tree(&root, &["Top/cover.jpg"]);
+                scan(&db, &root, false).unwrap();
+            }
+            fs::rename(root.join("Top/Pack"), temp.0.join("away")).unwrap();
+            if let Some(files) = left {
+                fs::create_dir(root.join("Top/Pack")).unwrap();
+                tree(&root.join("Top/Pack"), files);
+            }
+            if case == "its parent gone too" {
+                fs::remove_dir(root.join("Top")).unwrap();
+            }
+            // Another library with choices under the same keys.
+            add_library_row(&db, "other", &temp.0.join("other"));
+            db.lock().unwrap()
+                .execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('other','Top/Pack'), ('other','Top/Pack/A')", [])
+                .unwrap();
+            // Every row but this library's choices: the other library's are all among them.
+            let without_choices = |db| -> Vec<String> {
+                everything(db).into_iter()
+                    .filter(|row| !(row.starts_with("split_folders") && row.contains("Text(\"lib\")")))
+                    .collect()
+            };
+            let before = without_choices(&db);
+            let got = regroup(&db, "Top/Pack");
+            if got != Ok(forgotten("Top/Pack")) || chosen(&db) != ["Top/PackB"] || without_choices(&db) != before {
+                failures.push(format!("{case}: {got:?}, choices {:?}, other rows unchanged {}", chosen(&db), without_choices(&db) == before));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn an_edit_walks_and_groups_with_the_database_free() {
+        let (_temp, root, db) = indexed("edit_unlocked", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"]);
+        let db = Arc::new(db);
+        let watching = watch(db.clone());
+        let free = [("walk", true), ("group", true)];
+        assert_eq!(split(&db, &root, "Pack"), Ok(changed("Pack", 2, None)));
+        assert_eq!(watching.take(), free, "split");
+        assert_eq!(regroup(&db, "Pack"), Ok(changed("Pack", 1, Some(folder_id(&root, "Pack")))));
+        assert_eq!(watching.take(), free, "regroup");
+    }
+
+    #[test]
+    fn a_picture_beside_model_folders_can_be_split_and_regrouped() {
+        let (_temp, root, db) = indexed("loose_picture", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"]);
+        assert_eq!(split(&db, &root, "Pack"), Ok(changed("Pack", 2, None)));
+        assert_eq!(stored(&db, &root), ["Pack/A | A | a.stl", "Pack/B | B | b.stl"]);
+        assert_eq!(regroup(&db, "Pack"), Ok(changed("Pack", 1, Some(folder_id(&root, "Pack")))));
+        assert_eq!(stored(&db, &root), ["Pack | Pack | a.stl, b.stl, cover.jpg"]);
+        assert!(chosen(&db).is_empty());
+    }
+
+    #[test]
+    fn a_blender_file_anywhere_inside_keeps_a_regroup_from_only_forgetting() {
+        let (_temp, root, db) = indexed("blend_only", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"]);
+        split(&db, &root, "Pack").unwrap();
+        for gone in ["Pack/A/a.stl", "Pack/B/b.stl"] {
+            fs::remove_file(root.join(gone)).unwrap();
+        }
+        tree(&root, &["Pack/A/sub/scene.blend"]);
+        assert_eq!(regroup(&db, "Pack"), Ok(changed("Pack", 1, Some(folder_id(&root, "Pack")))));
+        assert_eq!(stored(&db, &root), ["Pack | Pack | cover.jpg, scene.blend"]);
+    }
+
+    /// Add a folder model row, as a damaged or out-of-date index could hold.
+    fn plant(db: &Mutex<Connection>, lib: &str, folder: &str) -> String {
+        let id = ModelKey { dir: Path::new(folder), stem: None }.id();
+        db.lock().unwrap().execute(
+            "INSERT INTO models (id,library_id,name,folder) VALUES (?1,?2,'planted',?3)",
+            params![id, lib, folder],
+        ).unwrap();
+        id
+    }
+
+    fn add_library_row(db: &Mutex<Connection>, id: &str, path: &Path) {
+        db.lock().unwrap().execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES (?1,?1,'local',?2,'idle','')",
+            params![id, path.to_string_lossy()],
+        ).unwrap();
+    }
+
+    #[test]
+    fn only_a_folder_model_or_a_stored_choice_of_this_library_is_changed() {
+        let (_temp, root, db) = indexed("targets", &["Pack/cover.jpg", "Pack/Hook.stl", "Pack/A/a.stl", "Pack/B/b.stl", "Plain/Hook.stl"]);
+        add_library_row(&db, "other", &root.join("elsewhere"));
+        let theirs = plant(&db, "other", &root.join("elsewhere/x").to_string_lossy());
+        let folder = |rel: &str| format!("{}/{rel}", root.display());
+        let outside = plant(&db, "lib", &format!("{}/../outside", root.display()));
+        let beyond = plant(&db, "lib", "/somewhere/else");
+        let doubled = plant(&db, "lib", &folder("Plain//sub"));
+        let dotted = plant(&db, "lib", &folder("Plain/./sub"));
+        let lost = plant(&db, "lib", &folder("Pl\u{FFFD}in"));
+        for rel in ["..", "Pack/../Pack", "Pl\u{FFFD}in"] {
+            choose(&db, rel);
+        }
+        db.lock().unwrap().execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('other', 'Pack')", []).unwrap();
+        let file_model = file_model_id(&root, "Pack", "Hook");
+        db.lock().unwrap().execute(
+            "INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib','Hook',?2)",
+            params![file_model, folder("Pack")],
+        ).unwrap();
+
+        let cases: [(&str, &str, FolderEdit, &str); 13] = [
+            ("another library's model", "lib", FolderEdit::Split(&theirs), INDEX_CHANGED),
+            ("a model that is gone", "lib", FolderEdit::Split("m0"), INDEX_CHANGED),
+            ("a library that is gone", "none", FolderEdit::Split(&theirs), INDEX_CHANGED),
+            ("a file model", "lib", FolderEdit::Split(&file_model), INDEX_CHANGED),
+            ("a folder that climbs out", "lib", FolderEdit::Split(&outside), INDEX_CHANGED),
+            ("a folder outside the library", "lib", FolderEdit::Split(&beyond), INDEX_CHANGED),
+            ("a doubled separator", "lib", FolderEdit::Split(&doubled), UPDATE_FAILED),
+            ("a dot in the path", "lib", FolderEdit::Split(&dotted), UPDATE_FAILED),
+            ("a name that lost bytes", "lib", FolderEdit::Split(&lost), UPDATE_FAILED),
+            ("a choice that was never made", "lib", FolderEdit::Regroup("Pack"), INDEX_CHANGED),
+            ("a key that climbs out", "lib", FolderEdit::Regroup(".."), INDEX_CHANGED),
+            ("a key that climbs back", "lib", FolderEdit::Regroup("Pack/../Pack"), INDEX_CHANGED),
+            ("a key that lost bytes", "lib", FolderEdit::Regroup("Pl\u{FFFD}in"), UPDATE_FAILED),
+        ];
+        assert_eq!(cases.len(), 13);
+        let mut failures = Vec::new();
+        for (case, lib, what, message) in cases {
+            let before = everything(&db);
+            let got = edit_folder(&db, &ScanFlags::default(), lib, what, &|_| {}, &|| {});
+            if got != Err(message) || everything(&db) != before {
+                failures.push(format!("{case}: {got:?}, unchanged {}", everything(&db) == before));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_model_another_library_lists_is_not_taken_from_it() {
+        let (_temp, root, db) = indexed("foreign", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"]);
+        // A second library inside this one, which lists the folder model at Pack/A that a
+        // split would list here.
+        add_library_row(&db, "inner", &root.join("Pack/A"));
+        let inner = root.join("Pack/A");
+        scan_index(&db, "inner", &inner, &walk_dirs(&inner), false, &AtomicBool::new(false), &|_| {}).unwrap();
+        let before = everything(&db);
+        assert_eq!(split(&db, &root, "Pack"), Err(LISTED_ELSEWHERE));
+        assert_eq!(everything(&db), before);
+    }
+
+    #[test]
+    fn files_that_another_library_also_lists_do_not_stop_an_edit() {
+        let (_temp, root, db) = indexed("shared_paths", &["Top/Pack/cover.jpg", "Top/Pack/A/a.stl", "Top/Pack/B/b.stl"]);
+        // A library above this one, which lists the same files as one model of its own.
+        add_library_row(&db, "outer", root.parent().unwrap());
+        tree(&root, &["cover.jpg"]);
+        let outer = root.parent().unwrap().to_path_buf();
+        let dirs: BTreeMap<_, _> = walk_dirs(&root);
+        scan_index(&db, "outer", &outer, &dirs, false, &AtomicBool::new(false), &|_| {}).unwrap();
+        fs::remove_file(root.join("cover.jpg")).unwrap();
+        let theirs = |db: &Mutex<Connection>| -> Vec<String> {
+            let conn = db.lock().unwrap();
+            let mut st = conn.prepare("SELECT m.folder || ' ' || f.path FROM models m JOIN files f ON f.model_id=m.id WHERE m.library_id='outer' ORDER BY f.id").unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            rows
+        };
+        let before = theirs(&db);
+        assert_eq!(before.len(), 4);
+        assert_eq!(split(&db, &root, "Top/Pack"), Ok(changed("Top/Pack", 2, None)));
+        assert_eq!(theirs(&db), before);
+        assert!(search_faults(&db).is_empty());
+    }
+
+    #[test]
+    fn another_librarys_models_and_choices_inside_the_folder_stay() {
+        let (_temp, root, db) = indexed("their_rows", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/A/deep/d.stl", "Pack/B/b.stl"]);
+        // A library inside the folder. No split of the outer one lists its folder.
+        let inner = root.join("Pack/A/deep");
+        add_library_row(&db, "inner", &inner);
+        scan_index(&db, "inner", &inner, &walk_dirs(&inner), false, &AtomicBool::new(false), &|_| {}).unwrap();
+        // It has choices of its own, under keys the edits below also use.
+        db.lock().unwrap().execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('inner','Pack'), ('inner','Pack/A')", []).unwrap();
+        let theirs = || -> Vec<String> {
+            everything(&db).into_iter().filter(|row| row.contains("Text(\"inner\")")).collect()
+        };
+        let files_of_theirs = || stored_pairs(&db.lock().unwrap(), "inner").unwrap();
+        let (rows, files) = (theirs(), files_of_theirs());
+        assert_eq!(files.len(), 1);
+
+        assert_eq!(split(&db, &root, "Pack"), Ok(changed("Pack", 2, None)));
+        assert_eq!((theirs(), files_of_theirs()), (rows.clone(), files.clone()), "after split");
+        assert_eq!(regroup(&db, "Pack"), Ok(changed("Pack", 1, Some(folder_id(&root, "Pack")))));
+        assert_eq!((theirs(), files_of_theirs()), (rows, files), "after regroup");
+        assert_eq!(search_faults(&db), Vec::<String>::new());
+    }
+
+    /// Makes one write of the next edit fail.
+    const FAILING_WRITES: [(&str, &str); 5] = [
+        ("the second file", "CREATE TABLE last_file AS SELECT MAX(id) AS id FROM files;
+            CREATE TRIGGER fail BEFORE INSERT ON files WHEN EXISTS (SELECT 1 FROM files WHERE id > (SELECT id FROM last_file))
+            BEGIN SELECT RAISE(ABORT, 'file'); END"),
+        ("a tag", "CREATE TRIGGER fail BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'tag'); END"),
+        ("a search row", "CREATE TRIGGER fail BEFORE INSERT ON search_fts_content BEGIN SELECT RAISE(ABORT, 'search'); END"),
+        ("the pictures marker", "CREATE TRIGGER fail BEFORE INSERT ON settings WHEN NEW.key='thumbs_pending:lib'
+            BEGIN SELECT RAISE(ABORT, 'marker'); END"),
+        ("an old model", "CREATE TRIGGER fail BEFORE DELETE ON models BEGIN SELECT RAISE(ABORT, 'delete'); END"),
+    ];
+
+    #[test]
+    fn an_edit_that_cannot_finish_changes_nothing() {
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for (write, trigger) in FAILING_WRITES {
+            for splitting in [true, false] {
+                cases += 1;
+                let (_temp, root, db) = indexed(&format!("rollback_{cases}"), &["Pack/cover.jpg", "Pack/Hook_supported.stl", "Pack/A/a.stl", "Pack/B/b.stl"]);
+                if !splitting {
+                    split(&db, &root, "Pack").unwrap();
+                }
+                db.lock().unwrap().execute("DELETE FROM settings WHERE key='thumbs_pending:lib'", []).unwrap();
+                db.lock().unwrap().execute_batch(trigger).unwrap();
+                let before = everything(&db);
+                let got = if splitting { split(&db, &root, "Pack") } else { regroup(&db, "Pack") };
+                if got != Err(UPDATE_FAILED) || everything(&db) != before {
+                    failures.push(format!("{write}, splitting {splitting}: {got:?}, unchanged {}", everything(&db) == before));
+                }
+            }
+        }
+        assert_eq!(cases, 10);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn what_the_user_set_on_a_folder_comes_back_with_it() {
+        let (_temp, root, db) = indexed("returning", &["cover.jpg", "notes.txt", "old.txt", "Hook.stl", "Arms/left.stl"]);
+        let id = folder_id(&root, "");
+        {
+            let conn = db.lock().unwrap();
+            write_print_status(&conn, &id, "printed").unwrap();
+            conn.execute("INSERT INTO user_collections (id,name) VALUES ('c','Mine')", []).unwrap();
+            conn.execute("INSERT INTO collection_members (collection_id,model_id) VALUES ('c',?1)", params![id]).unwrap();
+            set_name_override(&conn, "creator", "uncategorized", "Loose").unwrap();
+            conn.execute("UPDATE models SET thumb='/cache/t.jpg', dim_w=1, dim_d=2, dim_h=3 WHERE id=?1", params![id]).unwrap();
+        }
+        assert_eq!(split(&db, &root, ""), Ok(changed("", 2, None)));
+        fs::remove_file(root.join("old.txt")).unwrap();
+        assert_eq!(regroup(&db, ""), Ok(changed("", 1, Some(id.clone()))));
+
+        let model = build_model_full(&db.lock().unwrap(), &id).unwrap().expect("the same id");
+        assert_eq!(model.print_status, "printed");
+        assert_eq!((model.dim_w, model.dim_d, model.dim_h, model.thumb), (0, 0, 0, None));
+        assert!(model.preview.unwrap().ends_with("cover.jpg"));
+        let mut names: Vec<&str> = model.files.iter().map(|f| f.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Hook.stl", "cover.jpg", "left.stl", "notes.txt"]);
+        let conn = db.lock().unwrap();
+        let member: String = conn.query_row("SELECT model_id FROM collection_members WHERE collection_id='c'", [], |r| r.get(0)).unwrap();
+        assert_eq!(member, id);
+        assert_eq!(lookup_name(&conn, "creator", "uncategorized"), "Loose");
+    }
+
+    #[test]
+    fn what_the_user_set_on_a_listed_part_is_kept_through_a_regroup() {
+        let (_temp, root, db) = indexed("parts_kept", &["Pack/cover.jpg", "Pack/Hook.stl", "Pack/A/a.stl"]);
+        split(&db, &root, "Pack").unwrap();
+        let parts = [file_model_id(&root, "Pack", "Hook"), folder_id(&root, "Pack/A")];
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO user_collections (id,name) VALUES ('c','Mine')", []).unwrap();
+            for id in &parts {
+                write_print_status(&conn, id, "printed").unwrap();
+                conn.execute("INSERT INTO collection_members (collection_id,model_id) VALUES ('c',?1)", params![id]).unwrap();
+            }
+        }
+        let set = || -> Vec<String> {
+            everything(&db).into_iter()
+                .filter(|row| row.starts_with("print_status") || row.starts_with("collection_members"))
+                .collect()
+        };
+        let before = set();
+        assert_eq!(before.len(), 4);
+
+        regroup(&db, "Pack").unwrap();
+        assert_eq!(set(), before);
+        split(&db, &root, "Pack").unwrap();
+        assert_eq!(set(), before);
+        for id in &parts {
+            assert_eq!(build_model_full(&db.lock().unwrap(), id).unwrap().expect("the same id").print_status, "printed");
+        }
+    }
+
+    #[test]
+    fn splits_nest_and_regrouping_takes_the_inner_ones_too() {
+        const FILES: [&str; 8] = [
+            "A/cover.jpg", "A/x.stl", "A/In/cover.jpg", "A/In/y.stl", "A/In/Sub/z.stl",
+            "AB/cover.jpg", "AB/w.stl", "AB/Sub/v.stl",
+        ];
+        let (temp, root, db) = indexed("nesting", &FILES);
+        split(&db, &root, "AB").unwrap();
+        assert_eq!(split(&db, &root, "A"), Ok(changed("A", 2, None)));
+        assert_eq!(split(&db, &root, "A/In"), Ok(changed("A/In", 2, None)));
+        assert_eq!(chosen(&db), ["A", "A/In", "AB"]);
+        assert_eq!(portable(&db), forced(&temp, &root, &["A", "A/In", "AB"]));
+
+        let inner = folder_id(&root, "A/In");
+        assert_eq!(regroup(&db, "A/In"), Ok(changed("A/In", 1, Some(inner))));
+        assert!(search_faults(&db).is_empty());
+        // The same file models come back under the ids they had.
+        assert_eq!(split(&db, &root, "A/In"), Ok(changed("A/In", 2, None)));
+        assert_eq!(search_faults(&db), Vec::<String>::new());
+        assert_eq!(view(&db, "A").inner, 1);
+
+        assert_eq!(regroup(&db, "A"), Ok(changed("A", 1, Some(folder_id(&root, "A")))));
+        assert_eq!(chosen(&db), ["AB"]);
+        assert_eq!(portable(&db), forced(&temp, &root, &["AB"]));
+        assert_eq!(search_faults(&db), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_renamed_split_folder_is_forgotten_with_the_splits_inside_it() {
+        let (_temp, root, db) = indexed("renamed", &["A/cover.jpg", "A/In/y.stl", "A/In/cover.jpg", "A/w.stl", "AB/cover.jpg", "AB/w.stl", "AB/Sub/v.stl"]);
+        split(&db, &root, "A").unwrap();
+        choose(&db, "A/In");
+        choose(&db, "AB");
+        fs::rename(root.join("A"), root.join("Moved")).unwrap();
+        let rows = |db| -> Vec<String> {
+            everything(db).into_iter().filter(|row| !row.starts_with("split_folders")).collect()
+        };
+        let before = rows(&db);
+        assert_eq!(regroup(&db, "A"), Ok(forgotten("A")));
+        assert_eq!(chosen(&db), ["AB"]);
+        assert_eq!(rows(&db), before);
+    }
+
+    #[test]
+    fn a_folder_that_a_stopped_scan_left_half_done_is_replaced_whole() {
+        let (temp, root, db) = indexed("half_done", &["Pack/cover.jpg", "Pack/Hook.stl", "Pack/A/a.stl", "Keep/k.stl"]);
+        split(&db, &root, "Pack").unwrap();
+        // The whole folder's row beside the split ones, sharing their files.
+        let pack = root.join("Pack");
+        let dirs = walk_dirs(&pack);
+        let files: Vec<ScannedFile> = dirs.values().flat_map(|(files, _)| files.iter().cloned()).collect();
+        insert_record(&db.lock().unwrap(), "lib", &compute_record(&root, &pack, dirs[&pack].1, files)).unwrap();
+        assert_eq!(regroup(&db, "Pack"), Ok(changed("Pack", 1, Some(folder_id(&root, "Pack")))));
+        assert_eq!(portable(&db), forced(&temp, &root, &[]));
+    }
+
+    #[test]
+    fn search_follows_each_split_and_regroup() {
+        let (temp, root, db) = indexed("search_rows", &["Pack/cover.jpg", "Pack/zebrafish.stl", "Pack/other.stl", "Pack/A/aardvark.stl", "Pack/B/b.stl"]);
+        // A second library, whose rows the edits of the first leave alone.
+        let other = temp.0.join("other");
+        tree(&other, &["Walrus/walrus.stl"]);
+        add_library_row(&db, "other", &other);
+        scan_index(&db, "other", &other, &walk_dirs(&other), false, &AtomicBool::new(false), &|_| {}).unwrap();
+        // Each row's kind, typed id and text are those of a rebuild of the same database.
+        let as_rebuilt = |when: &str| {
+            let mut conn = db.lock().unwrap();
+            let kept = search_rows(&conn);
+            let tx = conn.transaction().unwrap();
+            rebuild_fts(&tx).unwrap();
+            assert_eq!(kept, search_rows(&tx), "{when}");
+            // Dropped, so the rebuild is rolled back and later steps see the edits' rows.
+        };
+        let index = SearchIndex::new(temp.0.join("index.db"));
+        let owner = |term: &str| {
+            let ranked = search_model_ids_ranked(&index, term).unwrap();
+            let files = quick_search_in(&index, term).unwrap().files;
+            (ranked, files.iter().map(|f| f.model_id.clone()).collect::<Vec<_>>())
+        };
+        let whole = folder_id(&root, "Pack");
+        let loose = file_model_id(&root, "Pack", "zebrafish");
+        let below = folder_id(&root, "Pack/A");
+        assert_eq!(owner("zebrafish"), (vec![whole.clone()], vec![whole.clone()]));
+
+        for round in ["split", "regroup", "split again"] {
+            let (zebrafish, aardvark) = if round == "regroup" {
+                regroup(&db, "Pack").unwrap();
+                (&whole, &whole)
+            } else {
+                split(&db, &root, "Pack").unwrap();
+                (&loose, &below)
+            };
+            assert_eq!(owner("zebrafish"), (vec![zebrafish.clone()], vec![zebrafish.clone()]), "{round}");
+            assert_eq!(owner("aardvark"), (vec![aardvark.clone()], vec![aardvark.clone()]), "{round}");
+            assert_eq!(search_faults(&db), Vec::<String>::new(), "{round}");
+            as_rebuilt(round);
+        }
+
+        // With the cover gone a regroup leaves the same subfolder models, under the same ids.
+        fs::remove_file(root.join("Pack/cover.jpg")).unwrap();
+        fs::remove_file(root.join("Pack/zebrafish.stl")).unwrap();
+        fs::remove_file(root.join("Pack/other.stl")).unwrap();
+        assert_eq!(regroup(&db, "Pack"), Ok(changed("Pack", 2, None)));
+        assert_eq!(search_faults(&db), Vec::<String>::new());
+        as_rebuilt("regroup under the same ids");
+        assert_eq!(owner("aardvark"), (vec![below.clone()], vec![below]));
+    }
+
+    #[test]
+    fn an_empty_list_of_ids_adds_no_search_rows() {
+        let (_temp, _root, db) = indexed("no_ids", &["Pack/A/a.stl"]);
+        let conn = db.lock().unwrap();
+        let before = search_rows(&conn);
+        assert!(!before.is_empty());
+        add_search_rows(&conn, Some(&[])).unwrap();
+        assert_eq!(search_rows(&conn), before);
+    }
+
+    #[test]
+    fn an_edit_reads_the_index_again_before_it_writes() {
+        // (case, whether a split, what changes between the walk and the write)
+        type Change = fn(&Connection, &Path);
+        let cases: [(&str, bool, Change); 8] = [
+            ("the library moved", true, |conn, _| {
+                conn.execute("UPDATE libraries SET path=path || '-moved' WHERE id='lib'", []).unwrap();
+            }),
+            ("the library was removed", true, |conn, _| {
+                conn.execute("DELETE FROM libraries WHERE id='lib'", []).unwrap();
+            }),
+            ("the model was removed", true, |conn, _| {
+                conn.execute("DELETE FROM models", []).unwrap();
+            }),
+            ("the model moved", true, |conn, root| {
+                conn.execute("UPDATE models SET folder=?1", params![root.join("Else").to_string_lossy()]).unwrap();
+            }),
+            ("a folder above became one model", true, |conn, root| {
+                let folder = root.to_string_lossy().into_owned();
+                let id = ModelKey { dir: root, stem: None }.id();
+                conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib','top',?2)", params![id, folder]).unwrap();
+            }),
+            ("the choice was removed", false, |conn, _| {
+                conn.execute("DELETE FROM split_folders", []).unwrap();
+            }),
+            ("a choice was made inside", false, |conn, _| {
+                conn.execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('lib','Top/Pack/A')", []).unwrap();
+            }),
+            ("a folder above became one model, regrouping", false, |conn, root| {
+                let folder = root.to_string_lossy().into_owned();
+                let id = ModelKey { dir: root, stem: None }.id();
+                conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib','top',?2)", params![id, folder]).unwrap();
+            }),
+        ];
+        assert_eq!(cases.len(), 8);
+        let mut failures = Vec::new();
+        for (n, (case, splitting, change)) in cases.into_iter().enumerate() {
+            let (temp, root, db) = indexed(&format!("revalidate_{n}"), &["Top/Pack/cover.jpg", "Top/Pack/A/a.stl", "Top/Pack/B/b.stl"]);
+            if !splitting {
+                split(&db, &root, "Top/Pack").unwrap();
+            }
+            let other = temp.0.join("index.db");
+            let after_change = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let got = {
+                let (seen, there, path) = (after_change.clone(), root.clone(), other.clone());
+                let _hook = before_each_write(move |write| {
+                    if write == Publish::Edit {
+                        let conn = crate::db::open(&path).unwrap();
+                        change(&conn, &there);
+                        *seen.borrow_mut() = everything(&Mutex::new(conn));
+                    }
+                });
+                if splitting { split(&db, &root, "Top/Pack") } else { regroup(&db, "Top/Pack") }
+            };
+            let unchanged = everything(&db) == *after_change.borrow();
+            if got != Err(INDEX_CHANGED) || !unchanged {
+                failures.push(format!("{case}: {got:?}, unchanged {unchanged}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn split_and_regroup_answers_reach_the_window_in_camel_case() {
+        assert_eq!(
+            serde_json::to_string(&changed("A/B", 1, Some("m1".into()))).unwrap(),
+            r#"{"lib":"lib","rel":"A/B","outcome":"done","models":1,"modelId":"m1"}"#
+        );
+        assert_eq!(serde_json::to_string(&forgotten("")).unwrap(), r#"{"lib":"lib","rel":"","outcome":"forgotten","models":0}"#);
+        assert_eq!(TOO_FEW_MODELS, "This folder no longer splits into more than one model.");
+        assert_eq!(LISTED_ELSEWHERE, "Another library already lists part of this folder, so Trove can't change it here.");
+        assert_eq!(EDIT_STOPPED, "Trove was busy with this library. Try again.");
+        assert_eq!(FOLDER_UNREADABLE, "Trove can't read this folder right now. Check that the drive is connected and that Trove can read the folder, then try again.");
+        assert_eq!(INDEX_CHANGED, "The index changed. Scan this library, then try again.");
+        assert_eq!(UPDATE_FAILED, "Trove couldn't update this folder.");
+    }
+
+    // ── splitting while other jobs run ───────────────────────────────────────
+
+    const SCANNING: &str = "Trove is scanning this library. Try again when it finishes, or stop the scan first.";
+    const EDITING: &str = "Trove is already changing this library. Try again when it finishes.";
+    const BUSY: &str = "Trove was busy with this library. Try again.";
+    const SPLITTABLE: [&str; 3] = ["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"];
+
+    /// An edit of `lib` under these flags, with `repair` for its hand-over.
+    fn edit_under(db: &Mutex<Connection>, flags: &ScanFlags, what: FolderEdit, repair: &dyn Fn()) -> Result<SplitChange, &'static str> {
+        edit_folder(db, flags, "lib", what, &|_| {}, repair)
+    }
+
+    #[test]
+    fn every_edit_that_claimed_the_library_frees_it_and_hands_over_to_a_repair() {
+        // (case, set up, what is asked, what it returns or `None` for a panic)
+        type Setup = fn(&Path, &Mutex<Connection>);
+        let cases: [(&str, Setup, &str, Option<Result<SplitChange, &str>>); 7] = [
+            ("split", |_, _| {}, "split", Some(Ok(changed("Pack", 2, None)))),
+            ("forgotten", |root, db| {
+                choose(db, "gone");
+                assert!(!root.join("gone").exists());
+            }, "forget", Some(Ok(forgotten("gone")))),
+            ("refused before the walk", |_, _| {}, "regroup", Some(Err(INDEX_CHANGED))),
+            ("refused after the walk", |root, _| fs::remove_file(root.join("Pack/A/a.stl")).unwrap(), "split", Some(Err(TOO_FEW_MODELS))),
+            ("refused by the drive", |root, _| fs::rename(root, root.with_extension("away")).unwrap(), "split", Some(Err(FOLDER_UNREADABLE))),
+            ("a write that failed", |_, db| {
+                db.lock().unwrap().execute_batch(FAILING_WRITES[1].1).unwrap();
+            }, "split", Some(Err(UPDATE_FAILED))),
+            ("a panic", |_, _| {}, "panic", None),
+        ];
+        assert_eq!(cases.len(), 7);
+        let mut failures = Vec::new();
+        for (n, (case, setup, asked, want)) in cases.into_iter().enumerate() {
+            let (_temp, root, db) = indexed(&format!("handover_{n}"), &SPLITTABLE);
+            setup(&root, &db);
+            let before = everything(&db);
+            let flags = ScanFlags::default();
+            let handed: std::cell::RefCell<Vec<bool>> = Default::default();
+            let repair = || handed.borrow_mut().push(idle(&flags));
+            let id = folder_id(&root, "Pack");
+            let what = match asked {
+                "forget" => FolderEdit::Regroup("gone"),
+                "regroup" => FolderEdit::Regroup("Pack"),
+                _ => FolderEdit::Split(&id),
+            };
+            let got = {
+                let _hook = (asked == "panic").then(|| before_each_write(|write| {
+                    if write == Publish::Edit { panic!("write") }
+                }));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit_under(&db, &flags, what, &repair))).ok()
+            };
+            // The hand-over comes once, with the library already free.
+            if got != want || *handed.borrow() != [true] || !idle(&flags) {
+                failures.push(format!("{case}: {got:?}, handed over {:?}, free {}", handed.borrow(), idle(&flags)));
+            }
+            if !matches!(got, Some(Ok(_))) && everything(&db) != before {
+                failures.push(format!("{case}: something changed"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn an_edit_that_panics_is_reported_as_one_that_failed() {
+        let got = tauri::async_runtime::block_on(off_the_main_thread(|| panic!("edit")));
+        assert_eq!(got, Err(UPDATE_FAILED.to_string()));
+        let got = tauri::async_runtime::block_on(off_the_main_thread(|| Err(TOO_FEW_MODELS)));
+        assert_eq!(got, Err(TOO_FEW_MODELS.to_string()));
+    }
+
+    #[test]
+    fn a_busy_library_is_not_edited() {
+        let (_temp, root, db) = indexed("busy_library", &SPLITTABLE);
+        let id = folder_id(&root, "Pack");
+        let cases: [(&str, fn(&ScanFlags) -> Arc<AtomicBool>, &str); 2] = [
+            ("a scan", |flags| flags.fresh("lib"), SCANNING),
+            ("another edit", |flags| flags.claim_edit("lib", &|_| {}).unwrap(), EDITING),
+        ];
+        assert_eq!(cases.len(), 2);
+        let mut failures = Vec::new();
+        for (case, hold, message) in cases {
+            let flags = ScanFlags::default();
+            let holder = hold(&flags);
+            let before = everything(&db);
+            let handed = Cell::new(0);
+            let got = edit_under(&db, &flags, FolderEdit::Split(&id), &|| handed.set(handed.get() + 1));
+            let kept = !holder.load(Ordering::SeqCst) && !idle(&flags);
+            if got != Err(message) || handed.get() != 0 || !kept || everything(&db) != before {
+                failures.push(format!("{case}: {got:?}, handed over {}, holder kept {kept}", handed.get()));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// What Eject does to the claim and the database.
+    fn eject(flags: &ScanFlags, conn: &Connection) {
+        flags.cancel("lib", None);
+        conn.execute("DELETE FROM libraries WHERE id='lib'", []).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_arrives_before_an_edit_writes_stops_it() {
+        let cases = ["rescan", "stop", "eject", "second edit"];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for case in cases {
+            let (temp, root, db) = indexed(&format!("before_the_write_{case}").replace(' ', "_"), &SPLITTABLE);
+            let flags = Arc::new(ScanFlags::default());
+            let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+            let after: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+            let handed = Cell::new(0);
+            let id = folder_id(&root, "Pack");
+            let got = {
+                let (held, seen, after, path) = (flags.clone(), seen.clone(), after.clone(), temp.0.join("index.db"));
+                let _hook = before_each_write(move |write| {
+                    if write != Publish::Edit {
+                        return;
+                    }
+                    let conn = crate::db::open(&path).unwrap();
+                    match case {
+                        "rescan" => {
+                            held.fresh("lib");
+                        }
+                        "stop" => {
+                            let stopped = held.cancel("lib", Some(Instant::now()));
+                            seen.borrow_mut().push(format!("stop left the status alone: {stopped}"));
+                        }
+                        "eject" => eject(&held, &conn),
+                        _ => seen.borrow_mut().push(format!("{:?}", held.claim_edit("lib", &|_| {}).map_err(|no| no.message()))),
+                    }
+                    *after.borrow_mut() = everything(&Mutex::new(conn));
+                });
+                edit_under(&db, &flags, FolderEdit::Split(&id), &|| handed.set(handed.get() + 1))
+            };
+            let (want, told, handed_want) = match case {
+                "rescan" => (Err(BUSY), vec![], 0),
+                "stop" => (Err(BUSY), vec!["stop left the status alone: true".to_string()], 0),
+                "eject" => (Err(BUSY), vec![], 0),
+                _ => (Ok(changed("Pack", 2, None)), vec![format!("Err({EDITING:?})")], 1),
+            };
+            if got != want || *seen.borrow() != told || handed.get() != handed_want {
+                failures.push(format!("{case}: {got:?}, {:?}, handed over {}", seen.borrow(), handed.get()));
+            }
+            if got.is_err() && everything(&db) != *after.borrow() {
+                failures.push(format!("{case}: the edit changed something"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_job_that_arrives_after_an_edit_checked_sees_what_it_wrote() {
+        let cases = ["rescan", "stop", "eject", "second edit"];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for case in cases {
+            let (_temp, root, db) = indexed(&format!("after_the_check_{case}").replace(' ', "_"), &SPLITTABLE);
+            let db = Arc::new(db);
+            let flags = Arc::new(ScanFlags::default());
+            let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+            let snapshot: std::rc::Rc<std::cell::RefCell<Option<std::sync::mpsc::Receiver<HashSet<String>>>>> = Default::default();
+            let handed = Cell::new(0);
+            let id = folder_id(&root, "Pack");
+            let got = {
+                let (db_there, held, seen, snapshot) = (db.clone(), flags.clone(), seen.clone(), snapshot.clone());
+                let _hook = after_each_check(move || match case {
+                    "rescan" => {
+                        held.fresh("lib");
+                        // The scan that was just registered reads the index, and has to wait for it.
+                        let (send, receive) = std::sync::mpsc::channel();
+                        let db = db_there.clone();
+                        std::thread::spawn(move || send.send(scan_snapshot(&db, "lib", false).unwrap().0));
+                        *snapshot.borrow_mut() = Some(receive);
+                    }
+                    "stop" => {
+                        let stopped = held.cancel("lib", Some(Instant::now()));
+                        seen.borrow_mut().push(format!("stop left the status alone: {stopped}"));
+                    }
+                    "eject" => {
+                        held.cancel("lib", None);
+                    }
+                    _ => seen.borrow_mut().push(format!("{:?}", held.claim_edit("lib", &|_| {}).map_err(|no| no.message()))),
+                });
+                edit_under(&db, &flags, FolderEdit::Split(&id), &|| handed.set(handed.get() + 1))
+            };
+            // A flagged claim leaves the pictures to whoever flagged it.
+            let (told, handed_want) = match case {
+                "stop" => (vec!["stop left the status alone: true".to_string()], 0),
+                "second edit" => (vec![format!("Err({EDITING:?})")], 1),
+                _ => (vec![], 0),
+            };
+            if got != Ok(changed("Pack", 2, None)) || *seen.borrow() != told || handed.get() != handed_want {
+                failures.push(format!("{case}: {got:?}, {:?}, handed over {}", seen.borrow(), handed.get()));
+            }
+            if let Some(read) = snapshot.borrow_mut().take() {
+                let choices = read.recv_timeout(std::time::Duration::from_secs(10)).expect("the snapshot");
+                if !choices.contains("Pack") {
+                    failures.push(format!("{case}: the scan read {choices:?}"));
+                }
+            }
+            if case == "eject" {
+                eject(&flags, &db.lock().unwrap());
+                if chosen(&db) != ["Pack"] {
+                    failures.push(format!("{case}: choices {:?}", chosen(&db)));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_folder_that_loses_its_cover_after_a_regroup_lists_its_subfolders_again() {
+        let (_temp, root, db) = indexed("cover_removed", &SPLITTABLE);
+        split(&db, &root, "Pack").unwrap();
+        regroup(&db, "Pack").unwrap();
+        fs::remove_file(root.join("Pack/cover.jpg")).unwrap();
+        scan(&db, &root, false).unwrap();
+        assert_eq!(stored(&db, &root), ["Pack/A | A | a.stl", "Pack/B | B | b.stl"]);
+        assert!(chosen(&db).is_empty());
+    }
+
+    #[test]
+    fn a_repair_that_gave_way_to_an_edit_runs_after_it() {
+        // (case, pictures pending, a repair holds the library when the edit starts,
+        //  another job takes the library before the hand-over) → (events, still pending)
+        let started_and_done = || vec![REPAIR_STARTED.to_string(), done(1, 1, false, "done", 0)];
+        let cases: [(&str, bool, bool, bool, Vec<String>, bool); 4] = [
+            ("took over a repair", true, true, false,
+                std::iter::once(CLOSED_REPAIR.to_string()).chain(started_and_done()).collect(), false),
+            ("kept a startup repair out", true, false, false, started_and_done(), false),
+            ("nothing pending", false, false, false, vec![], false),
+            ("another job came first", true, false, true, vec![], true),
+        ];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for (n, (case, pending, held, taken, want, still_pending)) in cases.into_iter().enumerate() {
+            let (temp, db) = repair_fixture(&format!("handed_over_{n}"), false, pending);
+            let root = temp.0.join("library");
+            let flags = ScanFlags::default();
+            let (log, events) = recorder();
+            let render = |_: &Mutex<Connection>, _: &str, _: &AtomicBool, _: &dyn Fn(ScanEvent)| true;
+            let running = held.then(|| flags.try_claim("lib").unwrap());
+            let id = folder_id(&root, "M");
+            // The startup repair comes by while the edit holds the library.
+            let skipped = std::rc::Rc::new(Cell::new(false));
+            let got = {
+                let repair = || {
+                    if taken {
+                        flags.fresh("lib");
+                    }
+                    repair_library(&db, "lib", &flags, &|_| true, &render, &events);
+                };
+                if !held {
+                    let claimed = flags.claim_edit("lib", &|_| {}).unwrap();
+                    repair_library(&db, "lib", &flags, &|_| true, &render, &events);
+                    skipped.set(log.borrow().is_empty());
+                    flags.release("lib", &claimed);
+                }
+                // The folder holds one model, so the split is refused.
+                edit_folder(&db, &flags, "lib", FolderEdit::Split(&id), &events, &repair)
+            };
+            let told: Vec<String> = log.borrow().iter().filter(|event| *event != "dataset-changed").cloned().collect();
+            if got != Err(TOO_FEW_MODELS) || told != want || has_pending(&db) != still_pending {
+                failures.push(format!("{case}: {got:?}, events {:?}, pending {}", log.borrow(), has_pending(&db)));
+            }
+            if !held && !skipped.get() {
+                failures.push(format!("{case}: the startup repair did not give way"));
+            }
+            if running.is_some_and(|flag| !flag.load(Ordering::SeqCst)) {
+                failures.push(format!("{case}: the repair was not stopped"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // ── what the window reads about splits ───────────────────────────────────
+
+    fn hydrated(db: &Mutex<Connection>, id: &str) -> Model {
+        model_with_split(db, id).unwrap().expect("the model")
+    }
+
+    fn preview(models: u32, hidden: u32) -> Option<SplitPreview> {
+        Some(SplitPreview { lib: "lib".into(), models, hidden })
+    }
+
+    fn link(rel: &str, name: &str) -> Option<SplitLink> {
+        Some(SplitLink { lib: "lib".into(), rel: rel.into(), name: name.into() })
+    }
+
+    #[test]
+    fn a_folder_model_says_what_splitting_it_would_list() {
+        // Listed after a split: `Hook` with its three files, `A` and `B`. Not listed: the
+        // cover and the notes.
+        let (_temp, root, db) = indexed("preview", &[
+            "Pack/cover.jpg", "Pack/notes.txt", "Pack/Hook.stl", "Pack/Hook.3mf", "Pack/Hook.jpg", "Pack/A/a.stl", "Pack/B/b.stl",
+            "Single/cover.jpg", "Single/A/a.stl",
+            "Chosen/cover.jpg", "Chosen/A/a.stl", "Chosen/B/b.stl",
+            "Plain/cover.jpg", "Plain/A/a.stl", "Plain/B/b.stl",
+        ]);
+        choose(&db, "Chosen");
+        // The same files under a folder spelled another way, and as a file model.
+        let respelled = plant(&db, "lib", &format!("{}//Plain", root.display()));
+        let file_model = file_model_id(&root, "Plain", "cover");
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib','x',?2)",
+                params![file_model, folder_path(&root, "Plain").unwrap().to_string_lossy()]).unwrap();
+            for id in [&respelled, &file_model] {
+                conn.execute("INSERT INTO files (model_id,name,type,size,path,is_part,geometry,color)
+                    SELECT ?1,name,type,size,path,is_part,geometry,color FROM files WHERE model_id=?2",
+                    params![id, folder_id(&root, "Plain")]).unwrap();
+            }
+        }
+        let cases: [(&str, String, Option<SplitPreview>); 6] = [
+            ("parts and subfolders", folder_id(&root, "Pack"), preview(3, 2)),
+            ("plain", folder_id(&root, "Plain"), preview(2, 1)),
+            ("one model", folder_id(&root, "Single"), None),
+            ("already chosen", folder_id(&root, "Chosen"), None),
+            ("spelled another way", respelled, None),
+            ("a file model", file_model, None),
+        ];
+        assert_eq!(cases.len(), 6);
+        let mut failures = Vec::new();
+        for (case, id, want) in cases {
+            let model = hydrated(&db, &id);
+            if model.split_preview != want {
+                failures.push(format!("{case}: {:?}", model.split_preview));
+            }
+            // Nothing to say, nothing in the JSON.
+            let json = serde_json::to_string(&model).unwrap();
+            if json.contains("splitPreview") != want.is_some() || json.contains("splitOf") {
+                failures.push(format!("{case}: {json}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(serde_json::to_string(&hydrated(&db, &folder_id(&root, "Pack"))).unwrap()
+            .contains(r#""splitPreview":{"lib":"lib","models":3,"hidden":2}"#));
+        // The preview is what the split then does.
+        assert_eq!(split(&db, &root, "Pack"), Ok(changed("Pack", 3, None)));
+    }
+
+    #[test]
+    fn a_split_takes_what_is_on_disk_not_what_the_preview_counted() {
+        let (_temp, root, db) = indexed("disk_counts", &["Grown/cover.jpg", "Grown/A/a.stl", "Grown/B/b.stl",
+            "Shrunk/cover.jpg", "Shrunk/A/a.stl", "Shrunk/B/b.stl"]);
+        tree(&root, &["Grown/C/c.stl"]);
+        fs::remove_file(root.join("Shrunk/B/b.stl")).unwrap();
+        for rel in ["Grown", "Shrunk"] {
+            assert_eq!(hydrated(&db, &folder_id(&root, rel)).split_preview, preview(2, 1), "{rel}");
+        }
+        assert_eq!(split(&db, &root, "Grown"), Ok(changed("Grown", 3, None)));
+        assert_eq!(split(&db, &root, "Shrunk"), Err(TOO_FEW_MODELS));
+    }
+
+    #[test]
+    fn a_folder_model_left_beside_its_stored_choice_can_be_split_again() {
+        let (_temp, root, db) = indexed("chosen_again", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"]);
+        choose(&db, "Pack");
+        assert_eq!(split(&db, &root, "Pack"), Ok(changed("Pack", 2, None)));
+        assert_eq!(chosen(&db), ["Pack"]);
+    }
+
+    #[test]
+    fn a_listed_model_names_the_nearest_split_it_came_from() {
+        let (_temp, root, db) = indexed("split_of", &["cover.jpg", "Loose.stl", "Pack/cover.jpg", "Pack/Hook.stl", "Pack/In/cover.jpg", "Pack/In/Key.stl", "Pack/In/Sub/s.stl",
+            "Pack/B/b.stl", "Plain/cover.jpg", "Plain/p.stl"]);
+        for rel in ["", "Pack", "Pack/In"] {
+            split(&db, &root, rel).unwrap();
+        }
+        let cases: [(&str, String, Option<SplitLink>); 6] = [
+            ("a file of the library root", file_model_id(&root, "", "Loose"), link("", "T")),
+            ("a folder below the root", folder_id(&root, "Plain"), link("", "T")),
+            ("a file of a split folder", file_model_id(&root, "Pack", "Hook"), link("Pack", "Pack")),
+            ("a folder in a split folder", folder_id(&root, "Pack/B"), link("Pack", "Pack")),
+            ("a file of a split inside a split", file_model_id(&root, "Pack/In", "Key"), link("Pack/In", "In")),
+            ("a folder two splits down", folder_id(&root, "Pack/In/Sub"), link("Pack/In", "In")),
+        ];
+        assert_eq!(cases.len(), 6);
+        let mut failures = Vec::new();
+        for (case, id, want) in cases {
+            let got = hydrated(&db, &id).split_of;
+            if got != want {
+                failures.push(format!("{case}: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        let json = serde_json::to_string(&hydrated(&db, &file_model_id(&root, "Pack", "Hook"))).unwrap();
+        assert!(json.contains(r#""splitOf":{"lib":"lib","rel":"Pack","name":"Pack"}"#), "{json}");
+
+        // A folder model is not listed from its own choice.
+        choose(&db, "Pack/B");
+        assert_eq!(hydrated(&db, &folder_id(&root, "Pack/B")).split_of, link("Pack", "Pack"));
+        // With `Pack` listed whole again, the split inside it lists nothing.
+        plant(&db, "lib", &folder_path(&root, "Pack").unwrap().to_string_lossy());
+        assert_eq!(hydrated(&db, &file_model_id(&root, "Pack/In", "Key")).split_of, link("Pack", "Pack"));
+
+        // The dataset is as it was.
+        let dataset = serde_json::to_string(&build_dataset(&db.lock().unwrap()).unwrap()).unwrap();
+        assert!(!dataset.contains("splitOf") && !dataset.contains("splitPreview"), "{dataset}");
+    }
+
+    fn member(id: String, rel: &str, kind: &'static str) -> SplitMember {
+        SplitMember { id, rel: rel.into(), kind }
+    }
+
+    fn view(db: &Mutex<Connection>, rel: &str) -> SplitFolder {
+        split_folder_view(&db.lock().unwrap(), "lib", rel).unwrap()
+    }
+
+    fn folder_of(rel: &str, name: &str, state: &'static str, inner: u32, members: Vec<SplitMember>) -> SplitFolder {
+        SplitFolder { lib: "lib".into(), rel: rel.into(), name: name.into(), state, inner, members }
+    }
+
+    #[test]
+    fn a_split_folder_shows_its_state_and_members() {
+        let (_temp, root, db) = indexed("split_view", &[
+            "Top/Pack/cover.jpg", "Top/Pack/Stand.stl", "Top/Pack/Stand.3mf", "Top/Pack/Stand.jpg", "Top/Pack/Stand/s.stl",
+            // Two file models of one folder, each shown by its own file.
+            "Top/Pack/Key.stl",
+            "Top/Pack/In/Deep/d.stl", "Top/Pack/In/cover.jpg", "Top/Pack/In/k.stl", "Top/PackB/cover.jpg", "Top/PackB/b.stl",
+        ]);
+        split(&db, &root, "Top/Pack").unwrap();
+        split(&db, &root, "Top/Pack/In").unwrap();
+        choose(&db, "Top/PackB");
+        let pack = || vec![
+            member(file_model_id(&root, "Top/Pack/In", "k"), "In/k.stl", "file"),
+            member(folder_id(&root, "Top/Pack/In/Deep"), "In/Deep", "folder"),
+            member(file_model_id(&root, "Top/Pack", "Key"), "Key.stl", "file"),
+            member(folder_id(&root, "Top/Pack/Stand"), "Stand", "folder"),
+            member(file_model_id(&root, "Top/Pack", "Stand"), "Stand.3mf", "file"),
+        ];
+        let mut want = pack();
+        want.sort_by(|a, b| a.rel.cmp(&b.rel));
+        assert_eq!(view(&db, "Top/Pack"), folder_of("Top/Pack", "Pack", "active", 1, want.clone()));
+
+        // A folder model standing at the split folder itself.
+        let own = plant(&db, "lib", &folder_path(&root, "Top/Pack").unwrap().to_string_lossy());
+        assert_eq!(view(&db, "Top/Pack").members[0], member(own.clone(), ".", "folder"));
+        db.lock().unwrap().execute("DELETE FROM models WHERE id=?1", params![own]).unwrap();
+
+        // Emptied, it is still a split to take back.
+        db.lock().unwrap().execute("DELETE FROM models", []).unwrap();
+        assert_eq!(view(&db, "Top/Pack"), folder_of("Top/Pack", "Pack", "active", 1, vec![]));
+
+        // A folder above listed whole.
+        plant(&db, "lib", &folder_path(&root, "Top").unwrap().to_string_lossy());
+        assert_eq!(view(&db, "Top/Pack"), folder_of("Top/Pack", "Pack", "dormant", 1, vec![]));
+
+        // The root: every other split is inside it.
+        choose(&db, "");
+        assert_eq!((view(&db, "").name, view(&db, "").inner, view(&db, "").state), ("T".to_string(), 3, "active"));
+
+        assert_eq!(view(&db, "Top"), folder_of("Top", "", "gone", 0, vec![]));
+        db.lock().unwrap().execute("DELETE FROM libraries WHERE id='lib'", []).unwrap();
+        assert_eq!(view(&db, "Top/Pack"), folder_of("Top/Pack", "", "gone", 0, vec![]));
+        assert_eq!(
+            serde_json::to_string(&folder_of("A", "A", "active", 0, vec![member("f1".into(), "x.stl", "file")])).unwrap(),
+            r#"{"lib":"lib","rel":"A","name":"A","state":"active","inner":0,"members":[{"id":"f1","rel":"x.stl","kind":"file"}]}"#
+        );
+    }
+
+    #[test]
+    fn the_list_of_splits_covers_the_libraries_there_are() {
+        let (_temp, root, db) = scan_fixture("split_list");
+        add_library_row(&db, "aaa", &root.join("other"));
+        for rel in ["B/C", ""] {
+            choose(&db, rel);
+        }
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO split_folders (library_id, rel_path) VALUES ('aaa','Z'), ('ejected','Y')", []).unwrap();
+        }
+        let links = split_links(&db.lock().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&links).unwrap(),
+            r#"[{"lib":"lib","rel":"","name":"T"},{"lib":"lib","rel":"B/C","name":"C"},{"lib":"aaa","rel":"Z","name":"Z"}]"#
+        );
+    }
+
+    // ── timing on a copy of an index ─────────────────────────────────────────
+
+    /// Longest a split or regroup may hold the database, for one folder and for a library
+    /// whose files are all below one folder.
+    const FOLDER_LIMIT_MS: f64 = 1_000.0;
+    const LIBRARY_LIMIT_MS: f64 = 5_000.0;
+
+    /// One library of an index, with the walk its file rows stand for.
+    struct Invented {
+        id: String,
+        root: PathBuf,
+        dirs: Walked,
+    }
+
+    /// Copy a database, with what is still in its write-ahead log, to new files. The one
+    /// given is only read.
+    fn duplicate(from: &Path, to: &Path) -> Result<(), &'static str> {
+        let copy = |from: &Path, to: &Path| -> std::io::Result<()> {
+            std::io::copy(&mut fs::File::open(from)?, &mut fs::File::create(to)?).map(drop)
+        };
+        let log = |db: &Path| {
+            let mut name = db.as_os_str().to_owned();
+            name.push("-wal");
+            PathBuf::from(name)
+        };
+        let failed = |_: std::io::Error| "the database can't be copied";
+        copy(from, to).map_err(failed)?;
+        if log(from).exists() {
+            copy(&log(from), &log(to)).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn open_copy(path: &Path) -> Result<Connection, &'static str> {
+        crate::db::open(path).map_err(|_| "the database can't be read")
+    }
+
+    /// Walks invented from the file rows: each library's files by the folder they are in,
+    /// with a made-up folder time. Also returns how many files lie outside their library.
+    fn invented_walks(conn: &Connection) -> rusqlite::Result<(Vec<Invented>, usize)> {
+        let libraries: Vec<(String, String)> = conn
+            .prepare("SELECT id, path FROM libraries ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut statement = conn.prepare(
+            "SELECT f.path, f.name, f.type, f.size FROM files f JOIN models m ON m.id=f.model_id
+             WHERE m.library_id=?1 ORDER BY f.path, f.id",
+        )?;
+        let (mut invented, mut outside) = (Vec::new(), 0);
+        for (id, root) in libraries {
+            let root = PathBuf::from(root);
+            let mut dirs = Walked::new();
+            let mut seen = HashSet::new();
+            let mut rows = statement.query(params![id])?;
+            while let Some(row) = rows.next()? {
+                let file = ScannedFile {
+                    path: row.get(0)?,
+                    name: row.get(1)?,
+                    ext: row.get(2)?,
+                    size: row.get::<_, i64>(3)? as u64,
+                };
+                // A walk names a file once, however many models hold it.
+                if !seen.insert(file.path.clone()) {
+                    continue;
+                }
+                match Path::new(&file.path).parent().filter(|dir| dir.starts_with(&root)) {
+                    Some(dir) => dirs.entry(dir.to_path_buf()).or_insert_with(|| (vec![], 1_700_000_000)).0.push(file),
+                    None => outside += 1,
+                }
+            }
+            if !dirs.is_empty() {
+                invented.push(Invented { id, root, dirs });
+            }
+        }
+        Ok((invented, outside))
+    }
+
+    /// What a library with no stored choice lists for a walk.
+    fn whole_records(root: &Path, dirs: &Walked) -> Result<Vec<ModelRecord>, &'static str> {
+        let area = EditArea { root: root.to_string_lossy().into_owned(), rel: String::new(), owned_above: false, choices: HashSet::new() };
+        records_to_write(&area, false, dirs, &AtomicBool::new(false))
+    }
+
+    fn record_pairs<'a>(records: impl IntoIterator<Item = &'a ModelRecord>) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = records
+            .into_iter()
+            .flat_map(|record| record.files.iter().map(|file| (file.path.clone(), record.id.clone())))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    fn add_probe_library(conn: &Connection, id: &str, root: &Path) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO libraries (id,name,type,path,status,last) VALUES (?1,'probe','local',?2,'idle','')",
+            params![id, root.to_string_lossy()],
+        )
+    }
+
+    /// Replace a library's index with `records` and no choice, as a scan would leave it,
+    /// and drop the libraries that overlap it, so that an edit meets no foreign model.
+    fn normalize(conn: &mut Connection, lib_id: &str, root: &Path, records: &[ModelRecord]) -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        let others: Vec<(String, String)> = tx
+            .prepare("SELECT id, path FROM libraries WHERE id<>?1")?
+            .query_map(params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (other, path) in others {
+            if Path::new(&path).starts_with(root) || root.starts_with(&path) {
+                tx.execute("DELETE FROM libraries WHERE id=?1", params![other])?;
+            }
+        }
+        tx.execute("DELETE FROM models WHERE library_id=?1", params![lib_id])?;
+        tx.execute("DELETE FROM split_folders WHERE library_id=?1", params![lib_id])?;
+        for record in records {
+            tx.execute("DELETE FROM models WHERE id=?1", params![record.id])?;
+            insert_record_strict(&tx, lib_id, record)?;
+        }
+        rebuild_fts(&tx)?;
+        tx.commit()
+    }
+
+    /// Whether a library holds exactly these files under these owners, and the search table
+    /// one row for every file and model.
+    fn fixture_holds(path: &Path, lib_id: &str, want: &[(String, String)]) -> Result<(), &'static str> {
+        let db = Mutex::new(open_copy(path)?);
+        let got = stored_pairs(&db.lock().unwrap(), lib_id).map_err(|_| "the database can't be read")?;
+        if got != want {
+            return Err("a file is missing, extra or owned twice");
+        }
+        if !search_faults(&db).is_empty() {
+            return Err("a search row is missing, left over or doubled");
+        }
+        Ok(())
+    }
+
+    /// One edit of a fixture: the records are prepared first, then the write is timed from
+    /// taking the database to giving it back. `walked` is what lies below the folder. A path
+    /// that could not be read, holding nothing indexed, makes the write check for it.
+    fn timed_edit(path: &Path, lib_id: &str, edit: FolderEdit, walked: &Walked) -> Result<(f64, usize), &'static str> {
+        let db = Mutex::new(open_copy(path)?);
+        let area = read_edit_area(&db.lock().unwrap(), lib_id, edit)?;
+        let dir = folder_path(Path::new(&area.root), &area.rel)?;
+        let cancel = AtomicBool::new(false);
+        let records = records_to_write(&area, matches!(edit, FolderEdit::Split(_)), walked, &cancel)?;
+        let listed = records.len();
+        let plan = EditPlan { records: Some(records), unreadable: vec![dir.join("probe-unreadable")] };
+        let started = Instant::now();
+        commit_edit(&db, &cancel, lib_id, edit, &area, &plan)?;
+        Ok((started.elapsed().as_secs_f64() * 1000.0, listed))
+    }
+
+    /// Split the folder at `rel` in a fixture and regroup it, checking the index after each.
+    /// Returns how many the split listed and the two times.
+    fn round_trip(path: &Path, lib: &Invented, rel: &str) -> Result<(usize, f64, f64), &'static str> {
+        let dir = folder_path(&lib.root, rel)?;
+        let below: Walked = lib.dirs.iter()
+            .filter(|(at, _)| at.starts_with(&dir))
+            .map(|(at, (files, mtime))| {
+                let files = files.iter()
+                    .map(|f| ScannedFile { name: f.name.clone(), ext: f.ext.clone(), size: f.size, path: f.path.clone() })
+                    .collect();
+                (at.clone(), (files, *mtime))
+            })
+            .collect();
+        let whole = whole_records(&lib.root, &lib.dirs)?;
+        let folder = ModelKey { dir: &dir, stem: None }.id();
+        let area = EditArea { root: lib.root.to_string_lossy().into_owned(), rel: rel.to_string(), owned_above: false, choices: HashSet::new() };
+        let parts = records_to_write(&area, true, &below, &AtomicBool::new(false))?;
+        let split_pairs = record_pairs(whole.iter().filter(|record| record.id != folder).chain(&parts));
+
+        let (split_ms, listed) = timed_edit(path, &lib.id, FolderEdit::Split(&folder), &below)?;
+        fixture_holds(path, &lib.id, &split_pairs)?;
+        let (regroup_ms, _) = timed_edit(path, &lib.id, FolderEdit::Regroup(rel), &below)?;
+        fixture_holds(path, &lib.id, &record_pairs(&whole))?;
+        Ok((listed, split_ms, regroup_ms))
+    }
+
+    /// Check a copy of an index and time the slowest edits on it. `report` gets counts and
+    /// times, never a name or a path.
+    fn probe(input: Option<std::ffi::OsString>, report: &mut Vec<String>) -> Result<(), &'static str> {
+        let source = PathBuf::from(input.ok_or("TROVE_SPLIT_PROBE_DB is not set")?);
+        let temp = TempRoot(std::env::temp_dir().join(format!("trove_probe_{}_{}", std::process::id(), fnv1a(&source.to_string_lossy()))));
+        let _ = fs::remove_dir_all(&temp.0);
+        fs::create_dir_all(&temp.0).map_err(|_| "no room for the copies")?;
+        let read = |_: rusqlite::Error| "the database can't be read";
+
+        let copy = temp.0.join("copy.db");
+        duplicate(&source, &copy)?;
+        let conn = open_copy(&copy)?;
+        let (libraries, outside) = invented_walks(&conn).map_err(read)?;
+        if libraries.is_empty() {
+            return Err("no indexed files");
+        }
+        let files: usize = libraries.iter().flat_map(|lib| lib.dirs.values()).map(|(files, _)| files.len()).sum();
+        report.push(format!("libraries={} files={files} outside_root={outside}", libraries.len()));
+
+        // The released grouping and this one, on the same walks.
+        let (mut released_models, mut current_models, mut identical) = (0, 0, true);
+        // Against what the index holds now. It may be older or half scanned: counts only.
+        let (mut stored_models, mut only_stored, mut only_computed, mut differing, mut two_owners) = (0, 0, 0, 0, 0);
+        for (n, lib) in libraries.iter().enumerate() {
+            let base = open_copy(&temp.0.join(format!("released_{n}.db")))?;
+            base.execute_batch("BEGIN").map_err(read)?;
+            add_probe_library(&base, &lib.id, &lib.root).map_err(read)?;
+            released::index(&base, &lib.id, &lib.root, &lib.dirs);
+            let current = whole_records(&lib.root, &lib.dirs)?;
+            let ids = |conn: &Connection| -> rusqlite::Result<HashSet<String>> {
+                conn.prepare("SELECT id FROM models WHERE library_id=?1")?
+                    .query_map(params![lib.id], |r| r.get(0))?
+                    .collect()
+            };
+            let released_ids = ids(&base).map_err(read)?;
+            let current_ids: HashSet<String> = current.iter().map(|record| record.id.clone()).collect();
+            let pairs = record_pairs(&current);
+            identical &= released_ids == current_ids && stored_pairs(&base, &lib.id).map_err(read)? == pairs;
+            released_models += released_ids.len();
+            current_models += current_ids.len();
+
+            let stored_ids = ids(&conn).map_err(read)?;
+            let stored = stored_pairs(&conn, &lib.id).map_err(read)?;
+            stored_models += stored_ids.len();
+            only_stored += stored_ids.difference(&current_ids).count();
+            only_computed += current_ids.difference(&stored_ids).count();
+            let (stored_set, computed_set): (HashSet<_>, HashSet<_>) = (stored.iter().collect(), pairs.iter().collect());
+            differing += stored_set.symmetric_difference(&computed_set).count();
+            let mut owned: HashMap<&str, usize> = HashMap::new();
+            for (path, _) in &stored {
+                *owned.entry(path).or_default() += 1;
+            }
+            two_owners += owned.values().filter(|&&owners| owners > 1).count();
+        }
+        let same = if identical { "yes" } else { "no" };
+        report.push(format!("no-choice grouping: released_models={released_models} current_models={current_models} identical={same}"));
+        report.push(format!(
+            "stored index: models={stored_models} only_stored={only_stored} only_computed={only_computed} owner_pairs_differing={differing} paths_with_two_owners={two_owners}"
+        ));
+        if !identical {
+            return Err("the grouping differs from the released one");
+        }
+
+        // The folder model with the most files that lists two or more once split.
+        let mut largest: Option<(usize, usize, String)> = None;
+        for (n, lib) in libraries.iter().enumerate() {
+            for record in whole_records(&lib.root, &lib.dirs)? {
+                if largest.as_ref().is_some_and(|(size, _, _)| *size >= record.files.len()) {
+                    continue;
+                }
+                let dir = Path::new(&record.folder);
+                let Some(rel) = choice_key(&lib.root, dir) else { continue };
+                // A split refuses a folder it can't spell back from its key.
+                if folder_path(&lib.root, &rel).map_or(true, |spelled| spelled.as_os_str() != record.folder.as_str()) {
+                    continue;
+                }
+                let area = EditArea { root: lib.root.to_string_lossy().into_owned(), rel: rel.clone(), owned_above: false, choices: HashSet::from([rel.clone()]) };
+                let below: BTreeMap<PathBuf, (Vec<ScannedFile>, i64)> = record.files.iter().fold(BTreeMap::new(), |mut dirs, f| {
+                    let at = Path::new(&f.path).parent().unwrap_or(dir).to_path_buf();
+                    let file = ScannedFile { name: f.name.clone(), ext: f.ext.clone(), size: f.size, path: f.path.clone() };
+                    dirs.entry(at).or_insert_with(|| (vec![], 1_700_000_000)).0.push(file);
+                    dirs
+                });
+                if group_split(&lib.root, &below, &area.choices).len() >= 2 {
+                    largest = Some((record.files.len(), n, rel));
+                }
+            }
+        }
+        let (size, n, rel) = largest.ok_or("no folder model lists two or more once split")?;
+        let lib = &libraries[n];
+        let fixture = temp.0.join("folder.db");
+        duplicate(&source, &fixture)?;
+        normalize(&mut open_copy(&fixture)?, &lib.id, &lib.root, &whole_records(&lib.root, &lib.dirs)?)
+            .map_err(|_| "a fixture can't be written")?;
+        let (listed, split_ms, regroup_ms) = round_trip(&fixture, lib, &rel)?;
+        report.push(format!("largest folder: files={size} listed_after_split={listed} split_ms={split_ms:.1} regroup_ms={regroup_ms:.1}"));
+
+        // Every file below one folder with a picture of its own: the largest edit possible.
+        let all = PathBuf::from("/trove-probe");
+        let mut dirs = Walked::new();
+        for (n, lib) in libraries.iter().enumerate() {
+            for (at, (files, mtime)) in &lib.dirs {
+                let below = at.strip_prefix(&lib.root).map_err(|_| "a folder is outside its library")?;
+                let at = all.join(n.to_string()).join(below);
+                let moved = files.iter()
+                    .map(|f| ScannedFile { name: f.name.clone(), ext: f.ext.clone(), size: f.size, path: at.join(&f.name).to_string_lossy().into_owned() })
+                    .collect();
+                dirs.insert(at, (moved, *mtime));
+            }
+        }
+        let cover = ScannedFile { name: "cover.jpg".into(), ext: "jpg".into(), size: 1, path: all.join("cover.jpg").to_string_lossy().into_owned() };
+        dirs.entry(all.clone()).or_insert_with(|| (vec![], 1_700_000_000)).0.push(cover);
+        let everything = Invented { id: "trove-probe".into(), root: all, dirs };
+        let records = whole_records(&everything.root, &everything.dirs)?;
+        if records.len() != 1 {
+            return Err("the invented folder is not listed as one model");
+        }
+        let size = records[0].files.len();
+        let fixture = temp.0.join("library.db");
+        duplicate(&source, &fixture)?;
+        {
+            let mut conn = open_copy(&fixture)?;
+            conn.execute_batch("DELETE FROM libraries; DELETE FROM split_folders").map_err(read)?;
+            add_probe_library(&conn, &everything.id, &everything.root).map_err(read)?;
+            normalize(&mut conn, &everything.id, &everything.root, &records).map_err(|_| "a fixture can't be written")?;
+        }
+        let (listed, library_split_ms, library_regroup_ms) = round_trip(&fixture, &everything, "")?;
+        report.push(format!(
+            "whole library: files={size} listed_after_split={listed} split_ms={library_split_ms:.1} regroup_ms={library_regroup_ms:.1}"
+        ));
+
+        if split_ms.max(regroup_ms) > FOLDER_LIMIT_MS || library_split_ms.max(library_regroup_ms) > LIBRARY_LIMIT_MS {
+            return Err("an edit held the database too long");
+        }
+        Ok(())
+    }
+
+    /// Run on a private copy of a real index: `TROVE_SPLIT_PROBE_DB` names the database,
+    /// which is copied and never opened in place. Prints counts and times only.
+    #[test]
+    #[ignore = "needs TROVE_SPLIT_PROBE_DB"]
+    fn split_probe_private() {
+        // A panic's message can carry a path or a name from the index: say only where it was.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(at) = info.location() {
+                eprintln!("probe stopped at {}:{}", at.file(), at.line());
+            }
+        }));
+        let mut report = Vec::new();
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe(std::env::var_os("TROVE_SPLIT_PROBE_DB"), &mut report)
+        }))
+        .unwrap_or(Err("a step panicked"));
+        std::panic::set_hook(hook);
+        for line in &report {
+            println!("{line}");
+        }
+        if let Err(why) = verdict {
+            println!("probe failed: {why}");
+            panic!("probe failed");
+        }
+    }
+
+    /// Each file's path and owning model, as one library stores them.
+    fn stored_pairs(conn: &Connection, lib_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut pairs: Vec<(String, String)> = conn
+            .prepare("SELECT f.path, f.model_id FROM files f JOIN models m ON m.id=f.model_id WHERE m.library_id=?1")?
+            .query_map(params![lib_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        pairs.sort();
+        Ok(pairs)
+    }
+
+    /// An index of two libraries, one with a folder to split.
+    fn probe_source(test: &str) -> (TempRoot, PathBuf, Mutex<Connection>) {
+        let (temp, root, db) = indexed(test, &["Pack/cover.jpg", "Pack/Hook.stl", "Pack/A/a.stl", "Pack/B/b.stl", "Other/o.stl"]);
+        let second = temp.0.join("second");
+        tree(&second, &["Kit/k.stl", "Kit/l.stl"]);
+        add_library_row(&db, "second", &second);
+        scan_index(&db, "second", &second, &walk_dirs(&second), false, &AtomicBool::new(false), &|_| {}).unwrap();
+        (temp, root, db)
+    }
+
+    /// The database's files as they are on disk.
+    fn source_bytes(temp: &TempRoot) -> (Vec<u8>, Vec<u8>) {
+        (fs::read(temp.0.join("index.db")).unwrap(), fs::read(temp.0.join("index.db-wal")).unwrap())
+    }
+
+    #[test]
+    fn the_probe_reports_counts_and_times_for_an_invented_index() {
+        let (temp, root, db) = probe_source("probe_report");
+        // A second owner for one file, as a stopped scan can leave.
+        let a = root.join("Pack/A");
+        let dirs = walk_dirs(&a);
+        let files: Vec<ScannedFile> = dirs.values().flat_map(|(files, _)| files.iter().cloned()).collect();
+        insert_record(&db.lock().unwrap(), "lib", &compute_record(&root, &a, dirs[&a].1, files)).unwrap();
+        let before = source_bytes(&temp);
+        assert!(!before.1.is_empty(), "the rows are still in the log");
+
+        let mut report = Vec::new();
+        let verdict = probe(Some(temp.0.join("index.db").into()), &mut report);
+        assert_eq!(verdict, Ok(()), "{report:#?}");
+        // Seen with `--nocapture`.
+        println!("{}", report.join("\n"));
+        let counts: Vec<&str> = report.iter().map(|line| line.split(" split_ms=").next().unwrap()).collect();
+        assert_eq!(counts, [
+            "libraries=2 files=7 outside_root=0",
+            "no-choice grouping: released_models=3 current_models=3 identical=yes",
+            "stored index: models=4 only_stored=1 only_computed=0 owner_pairs_differing=1 paths_with_two_owners=1",
+            "largest folder: files=4 listed_after_split=3",
+            "whole library: files=8 listed_after_split=3",
+        ]);
+        for line in &report[3..] {
+            assert!(line.contains(" split_ms=") && line.contains(" regroup_ms="), "{line}");
+        }
+        let root = temp.0.to_string_lossy().into_owned();
+        assert!(report.iter().all(|line| !line.contains(&root) && !line.contains("Pack")), "{report:#?}");
+        // The index it was given is only read.
+        assert_eq!(source_bytes(&temp), before);
+    }
+
+    #[test]
+    fn the_probe_fails_without_an_index_it_can_read() {
+        let (temp, _root, _db) = scan_fixture("probe_input");
+        fs::write(temp.0.join("notes.db"), b"not a database, only some text that is long enough to be read as a header").unwrap();
+        drop(crate::db::open(&temp.0.join("empty.db")).unwrap());
+        let cases: [(&str, Option<PathBuf>, &str); 4] = [
+            ("not set", None, "TROVE_SPLIT_PROBE_DB is not set"),
+            ("missing", Some(temp.0.join("absent.db")), "the database can't be copied"),
+            ("not a database", Some(temp.0.join("notes.db")), "the database can't be read"),
+            ("nothing indexed", Some(temp.0.join("empty.db")), "no indexed files"),
+        ];
+        assert_eq!(cases.len(), 4);
+        let mut failures = Vec::new();
+        for (case, input, message) in cases {
+            let got = probe(input.map(Into::into), &mut Vec::new());
+            if got != Err(message) {
+                failures.push(format!("{case}: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn the_probe_catches_a_file_with_two_owners_or_a_stray_search_row() {
+        let (temp, root, db) = indexed("probe_checks", &["Pack/cover.jpg", "Pack/A/a.stl", "Pack/B/b.stl"]);
+        let path = temp.0.join("index.db");
+        let want = stored_pairs(&db.lock().unwrap(), "lib").unwrap();
+        assert_eq!(fixture_holds(&path, "lib", &want), Ok(()));
+
+        let search = "a search row is missing, left over or doubled";
+        db.lock().unwrap().execute_batch("INSERT INTO search_fts (kind, ref_id, text) SELECT kind, ref_id, text FROM search_fts LIMIT 1").unwrap();
+        assert_eq!(fixture_holds(&path, "lib", &want), Err(search));
+        rebuild_fts(&db.lock().unwrap()).unwrap();
+
+        let a = root.join("Pack/A");
+        let dirs = walk_dirs(&a);
+        let files: Vec<ScannedFile> = dirs.values().flat_map(|(files, _)| files.iter().cloned()).collect();
+        insert_record(&db.lock().unwrap(), "lib", &compute_record(&root, &a, dirs[&a].1, files)).unwrap();
+        rebuild_fts(&db.lock().unwrap()).unwrap();
+        assert_eq!(fixture_holds(&path, "lib", &want), Err("a file is missing, extra or owned twice"));
+    }
+
+    #[test]
+    fn a_folder_key_is_rebuilt_as_the_walk_spells_it() {
+        let (_temp, root, _db) = scan_fixture("rebuilt_folders");
+        tree(&root, &["a.stl", "A/b.stl", "A/B/c.stl", "Creator/Series/x y/d.stl"]);
+        let slashed = PathBuf::from(format!("{}/", root.display()));
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        for library in [root.clone(), slashed] {
+            for dir in walk_dirs(&library).keys() {
+                checked += 1;
+                let rel = choice_key(&library, dir).unwrap();
+                let rebuilt = folder_path(&library, &rel).map(|path| path.into_os_string());
+                if rebuilt.as_deref() != Ok(dir.as_os_str()) {
+                    failures.push(format!("{rel:?}: walked {dir:?}, rebuilt {rebuilt:?}"));
+                }
+            }
+        }
+        assert_eq!(checked, 8);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_folder_key_that_leaves_the_library_or_lost_its_name_is_refused() {
+        let cases: [(&str, &str); 10] = [
+            ("..", INDEX_CHANGED),
+            ("A/..", INDEX_CHANGED),
+            ("A/../../B", INDEX_CHANGED),
+            ("/etc", INDEX_CHANGED),
+            ("A//B", INDEX_CHANGED),
+            ("./A", INDEX_CHANGED),
+            ("A/.", INDEX_CHANGED),
+            ("A/", INDEX_CHANGED),
+            ("lost\u{FFFD}name", UPDATE_FAILED),
+            ("A/lost\u{FFFD}", UPDATE_FAILED),
+        ];
+        assert_eq!(cases.len(), 10);
+        let mut failures = Vec::new();
+        for (rel, message) in cases {
+            let got = folder_path(Path::new("/library"), rel);
+            if got != Err(message) {
+                failures.push(format!("{rel:?}: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_looked_for_without_following_links_below_the_library() {
+        use std::os::unix::fs::symlink;
+        let (temp, root, _db) = scan_fixture("linked_folders");
+        tree(&root, &["A/B/c.stl", "file.stl"]);
+        symlink(root.join("A"), root.join("link")).unwrap();
+        symlink(&root, temp.0.join("linked-root")).unwrap();
+        let linked_root = temp.0.join("linked-root");
+        let cases: [(&str, &Path, &str, Result<bool, &str>); 9] = [
+            ("the root", &root, "", Ok(true)),
+            ("a folder", &root, "A/B", Ok(true)),
+            ("a linked root", &linked_root, "", Ok(true)),
+            ("below a linked root", &linked_root, "A/B", Ok(true)),
+            ("gone", &root, "A/gone", Ok(false)),
+            ("gone with its parent", &root, "gone/B", Ok(false)),
+            ("a link", &root, "link", Err(INDEX_CHANGED)),
+            ("through a link", &root, "link/B", Err(INDEX_CHANGED)),
+            ("a file in its place", &root, "file.stl", Err(FOLDER_UNREADABLE)),
+        ];
+        assert_eq!(cases.len(), 9);
+        let mut failures = Vec::new();
+        for (case, library, rel, want) in cases {
+            let got = folder_is_there(library, &folder_path(library, rel).unwrap());
+            if got != want {
+                failures.push(format!("{case}: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

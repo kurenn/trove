@@ -101,6 +101,69 @@ export interface Model {
   real?: boolean;
   /** Absent or empty means no user-set print status. */
   printStatus?: PrintStatus;
+
+  // Set by `get_model` (and by the browser mock's rows) only; absent otherwise.
+  /** This folder model can be split into more than one model. */
+  splitPreview?: SplitPreview;
+  /** The nearest split folder this model is in. */
+  splitOf?: SplitLink;
+}
+
+/* ── Split folders (mirrors the backend's split/regroup commands) ── */
+
+/** A folder in a library. `rel` is slash-joined; "" is the library root. */
+export interface SplitKey {
+  lib: string;
+  rel: string;
+}
+
+export interface SplitLink extends SplitKey {
+  /** The folder's name; the library's name at the root. */
+  name: string;
+}
+
+export interface SplitPreview {
+  lib: string;
+  /** How many models a split would give (an estimate from the indexed files). */
+  models: number;
+  /** Files that would no longer be listed. */
+  hidden: number;
+}
+
+export interface SplitResult extends SplitKey {
+  outcome: "done";
+  models: number;
+}
+
+export interface RegroupResult extends SplitKey {
+  /** "forgotten": only the choice was removed; listed models did not change. */
+  outcome: "done" | "forgotten";
+  models: number;
+  /** Present only when exactly one model is left. */
+  modelId?: string;
+}
+
+/** What a split or regroup ends as. "stale" means it was committed but the list
+    could not be read again; "refused" carries the string to show. */
+export type EditOutcome<R> =
+  | R
+  | { outcome: "refused"; message: string }
+  | { outcome: "stale"; result: R };
+
+export interface SplitMember {
+  id: string;
+  /** Path below the split folder ("." for the folder itself). */
+  rel: string;
+  kind: "file" | "folder";
+}
+
+export interface SplitFolderInfo extends SplitLink {
+  /** "dormant": a folder above is one model, so the split has no effect.
+      "gone": there is no such choice. */
+  state: "active" | "dormant" | "gone";
+  /** Split choices inside this folder. */
+  inner: number;
+  members: SplitMember[];
 }
 
 export interface SlicerStatus {
@@ -253,6 +316,7 @@ export type Route =
   | { name: "creators" }
   | { name: "creator"; id: string }
   | { name: "model"; id: string }
+  | ({ name: "split" } & SplitKey)
   | { name: "storage"; openAdd?: boolean }
   | { name: "settings" };
 

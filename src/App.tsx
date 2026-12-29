@@ -15,6 +15,7 @@ import { DetailScreen } from "./screens/Detail";
 import { StorageScreen } from "./screens/Storage";
 import { SettingsScreen } from "./screens/Settings";
 import { SetupWizard } from "./screens/Setup";
+import { EditNotice, ReplacedModel, SplitFolderScreen, modelPage } from "./screens/SplitFolder";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ReindexBanner } from "./components/ReindexBanner";
 import { modelById } from "./data/dataset";
@@ -30,6 +31,9 @@ function MeshTest({ mesh, ext }: { mesh: string; ext: string }) {
 function Screen() {
   const route = useApp((s) => s.route);
   const nav = useApp((s) => s.nav);
+  // A split takes its parent off the list: the page still on it must hear of it.
+  // Only that model's entry, so other publications do not re-run the choice below.
+  const split = useApp((s) => (s.route.name === "model" ? s.replaced[s.route.id] : undefined));
   switch (route.name) {
     case "library": return <LibraryScreen />;
     case "search": return <SearchScreen route={route} />;
@@ -39,13 +43,20 @@ function Screen() {
     case "creators": return <CreatorsScreen />;
     case "creator": return <CreatorDetail id={route.id} />;
     case "model": {
-      const m = modelById(route.id);
-      if (!m) { nav({ name: "library" }); return null; }
-      return <DetailScreen model={m} />;
+      const at = modelPage(modelById(route.id), split);
+      if (at.page === "split") return <ReplacedModel split={at.split} />;
+      if (at.page === "library") { nav({ name: "library" }); return null; }
+      return <DetailScreen model={at.model} />;
     }
+    case "split": return <SplitFolderScreen lib={route.lib} rel={route.rel} />;
     case "storage": return <StorageScreen route={route} />;
     case "settings": return <SettingsScreen />;
-    default: return <LibraryScreen />;
+    default: {
+      // A route without a case fails the typecheck here; a bad dev link still lands somewhere.
+      const unhandled: never = route;
+      void unhandled;
+      return <LibraryScreen />;
+    }
   }
 }
 
@@ -135,7 +146,9 @@ export default function App() {
     if (p.get("phase") === "setup") setPhase("setup");
     if (p.get("onboarded") === "1") setPhase("app"); // skip onboarding for QA/screenshots
     const s = p.get("s");
-    if (s) {
+    if (s === "split") {
+      nav({ name: "split", lib: p.get("lib") || "", rel: p.get("rel") || "" });
+    } else if (s) {
       const id = p.get("id") || "";
       nav({ name: s as never, id } as never);
     }
@@ -201,11 +214,12 @@ export default function App() {
           <Topbar />
           <UpdateBanner />
           <ReindexBanner />
+          <EditNotice />
           <div className="content" ref={contentRef}><Screen /></div>
         </div>
       </div>
       <SearchModal />
-      {toastMsg && <div className="toast fade-in"><Icon name="check" size={17} style={{ color: "var(--accent)" }} /> {toastMsg}</div>}
+      {toastMsg && <div className="toast fade-in"><Icon name="check" size={17} style={{ color: "var(--accent)", flexShrink: 0 }} /> {toastMsg}</div>}
     </>
   );
 }
