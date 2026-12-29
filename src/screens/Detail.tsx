@@ -6,6 +6,7 @@ import { Thumb, Viewer3D, useImageFallback, type ViewerMode } from "../three/Vie
 import { MiniCard, StatusBadge } from "../components/cards";
 import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateProject, plateLabel, plateAriaLabel, platesSummary, slicerFile, cadFile } from "../data/dataset";
 import { CollectionMenu } from "../components/CollectionMenu";
+import { SplitPanel, splitControls, useSplitDialog, type SplitControls } from "./SplitFolder";
 import { useApp } from "../lib/store";
 import { isTauri, api, revealInManager, copyText } from "../lib/tauri";
 import { fmtNum } from "../lib/format";
@@ -44,6 +45,8 @@ export function DetailScreen({ model }: { model: Model }) {
   // The dataset row is the live source of print status in all three cases.
   const liveRow = useApp((s) => s.data.MODELS.find((x) => x.id === model.id));
   useDataset(); // re-render if the dataset swaps
+  const splitFolder = useApp((s) => s.splitFolder);
+  const splitDialog = useSplitDialog();
 
   // The grid ships slim models; pull the on-demand-hydrated full record (files,
   // parts, folder, desc) and fetch it on open. Until it lands the poster + identity
@@ -55,6 +58,12 @@ export function DetailScreen({ model }: { model: Model }) {
   const m = full ?? model;
   const status = printStatusOf(liveRow ?? m);
   const hydrating = isTauri && !full;
+  // A refresh reads the record again: the split buttons stay meanwhile.
+  const lastSplit = useRef<SplitControls | null>(null);
+  const split = splitControls(lastSplit.current, model.id, hydrating ? undefined : m);
+  lastSplit.current = split;
+  // A split or regroup of this library is out: no second one may be offered.
+  const splitBusy = useApp((s) => !!split?.preview && !!s.edits[split.preview.lib]);
   const creator = creatorById(m.creator) ?? UNKNOWN_CREATOR;
   const collection = collectionById(m.collection);
   const [mode, setMode] = useState<ViewerMode>("rotate");
@@ -425,6 +434,17 @@ export function DetailScreen({ model }: { model: Model }) {
             <CollectionMenu model={m} />
           </div>
 
+          {split && (
+            <SplitPanel
+              preview={split.preview}
+              link={split.link}
+              working={splitBusy}
+              onSplit={(opener, { lib, models, hidden }) =>
+                splitDialog.open({ opener, lib, ask: { kind: "split", name: m.name, models, hidden }, run: () => splitFolder(lib, m.id) })}
+              onOpen={({ lib, rel }) => nav({ name: "split", lib, rel })}
+            />
+          )}
+
           <div className="panel">
             <div className="panel-h"><Icon name="cube" size={18} /> {partCount > 1 ? "Parts" : "Part"} <span className="faint" style={{ fontWeight: 500, marginLeft: 4 }}>{fmtNum(partCount)}</span>
               {partCount > 1 && !hydrating && <span className="faint" style={{ fontWeight: 500, fontSize: 12.5, marginLeft: "auto" }}>tap to view</span>}
@@ -478,6 +498,9 @@ export function DetailScreen({ model }: { model: Model }) {
           {sims.map((s) => <MiniCard key={s.id} m={s} onOpen={(mm) => nav({ name: "model", id: mm.id })} />)}
         </div>
       </div>}
+
+      {/* Outside the panel: a refresh that rehydrates the model must not close it. */}
+      {splitDialog.dialog}
     </div>
   );
 }

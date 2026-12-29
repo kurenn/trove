@@ -7,6 +7,8 @@ import { Icon } from "../components/Icons";
 import { useApp } from "../lib/store";
 import { isTauri, api, pickFolder } from "../lib/tauri";
 import { fmtNum } from "../lib/format";
+import { nModels } from "../data/dataset";
+import { SplitChoices } from "./SplitFolder";
 import type { Library, LibSourceType, LibStatus, Route } from "../data/types";
 
 const LIB_SOURCES: { id: LibSourceType; ico: string; t: string; d: string }[] = [
@@ -22,6 +24,13 @@ function StatusPill({ status }: { status: LibStatus }) {
   if (status === "error") return <span className="lib-status error"><Icon name="info" size={13} /> can't read</span>;
   return <span className="lib-status idle"><span className="dot" /> idle</span>;
 }
+
+const nFiles = (n: number) => `${fmtNum(n)} file${n === 1 ? "" : "s"}`;
+/** The counts under the page's title. */
+export const librarySummary = (libs: Library[]) =>
+  `${fmtNum(libs.length)} mounted · ${nModels(libs.reduce((n, x) => n + x.models, 0))}`;
+/** A library card's two counts. */
+export const libraryCounts = (lib: Library) => [nModels(lib.models), nFiles(lib.files)];
 
 interface Draft {
   source: LibSourceType;
@@ -51,6 +60,11 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
   const [draft, setDraft] = useState<Draft>({ source: "local", path: "", organize: true, tags: true, thumbs: true, watch: true });
 
   useEffect(() => { if (isTauri) refresh(); }, [refresh]);
+
+  const nav = useApp((s) => s.nav);
+  const splitList = useApp((s) => s.splitList);
+  const listSplitFolders = useApp((s) => s.listSplitFolders);
+  useEffect(() => { void listSplitFolders(); }, [listSplitFolders]);
 
   const placeholder = draft.source === "smb" ? "//nas.local/prints" : "/srv/3d-models";
 
@@ -124,12 +138,10 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
     toast("Folder ejected");
   };
 
-  const totalModels = libs.reduce((n, x) => n + x.models, 0);
-
   return (
     <div className="content-inner fade-in" style={{ maxWidth: 880 }}>
       <div className="page-head">
-        <div><h1 className="page-title">Libraries</h1><p className="page-sub">Mounted folders Trove watches &amp; indexes · {fmtNum(libs.length)} mounted · {fmtNum(totalModels)} models</p></div>
+        <div><h1 className="page-title">Libraries</h1><p className="page-sub">Mounted folders Trove watches &amp; indexes · {librarySummary(libs)}</p></div>
         {!adding && <button className="btn btn-primary" onClick={() => setAdding(true)}><Icon name="plus" size={17} /> Mount folder</button>}
       </div>
 
@@ -186,7 +198,9 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
       )}
 
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        {libs.map((lib) => (
+        {libs.map((lib) => {
+          const [models, files] = libraryCounts(lib);
+          return (
           <div key={lib.id} className="lib-card fade-in">
             <div className="source-ico" style={{ width: 46, height: 46 }}><Icon name={libIco(lib.type)} size={22} /></div>
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -196,8 +210,8 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
               </div>
               <div className="file-sub" style={{ marginTop: 3 }}>{libType(lib.type)} · {lib.path}</div>
               <div className="muted" style={{ fontSize: 12.5, marginTop: 6, display: "flex", gap: 16 }}>
-                <span><Icon name="cube" size={13} style={{ verticalAlign: "-2px" }} /> {fmtNum(lib.models)} models</span>
-                <span>{fmtNum(lib.files)} files</span>
+                <span><Icon name="cube" size={13} style={{ verticalAlign: "-2px" }} /> {models}</span>
+                <span>{files}</span>
                 <span className="faint">scanned {lib.last}</span>
               </div>
               {lib.status === "error" && (
@@ -212,8 +226,16 @@ export function StorageScreen({ route }: { route: Extract<Route, { name: "storag
               <button className="btn btn-icon btn-sm" onClick={() => eject(lib.id)} title="Eject"><Icon name="trash" size={15} /></button>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
+
+      <SplitChoices
+        list={splitList}
+        libraryName={(id) => libs.find((l) => l.id === id)?.name}
+        onOpen={({ lib, rel }) => nav({ name: "split", lib, rel })}
+        onRetry={() => void listSplitFolders()}
+      />
 
       <div className="autotag-banner" style={{ marginTop: 18 }}>
         <Icon name="info" size={17} /> Trove indexes files in place. Ejecting a folder removes it from the library but never deletes your files.

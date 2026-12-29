@@ -4,7 +4,14 @@ All notable changes to Trove. This project uses [semantic versioning](https://se
 The section for each version becomes that version's GitHub release notes.
 
 ## [Unreleased]
+### Added
+- **Split a folder into separate models.** If Trove lists a folder as one model but its indexed files could make two or more, the model page now has a "Split into N models…" button. This works for a whole library too. Loose files with exactly the same name before the extension become one model if at least one of them is a model file, and subfolders are grouped as usual.
+- **Undo a split with Regroup.** Open the split folder from "In split folder" on one of its models, or from "Split folders" on the Libraries page, and press "Regroup". This also undoes any splits inside that folder. If a folder above it is listed as one model, the split has no effect and the button says "Forget this split" instead.
+- **Your folders stay as they are.** Splitting and regrouping change only what Trove lists: nothing in your folders is moved or changed, and you don't need to reindex. Print status and collections aren't copied to the new models. They stay with the model you set them on, and come back when Trove lists that same model again, for example after you regroup.
+- **The drive has to be connected.** Split and Regroup check the folder on disk again, and neither starts while that library is being scanned or another folder in it is being split or regrouped. While a folder is split, files that belong to none of its models, such as notes or a cover picture in that folder, aren't listed in Trove.
+
 ### Fixed
+- **Messages at the bottom of the window are easier to read.** They are now centred instead of starting at the middle. Long ones used to disappear after the same 2.2 seconds as short ones; now they stay longer, according to their length.
 - **Stop really stops a scan.** Before, Trove went on saving the rest if you pressed Stop after it had read the folders. Now it stops there and keeps what it had already saved. Stop also works for the scans Trove starts by itself when a watched folder changes.
 
 ## [2.4.0]

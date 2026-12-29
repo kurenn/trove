@@ -22,6 +22,66 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-29 — A folder is split only by the user's choice, kept in Trove's own database, and applied by reading that folder again
+
+**Decision:** A folder listed as one model, a library root included, is split only
+when the user asks. The choice is stored in `split_folders`, by library and path
+below the root, and later scans of that library group by it; a choice under a folder
+that is listed as one model has no effect. Split and Regroup check the folder on
+disk again: they walk it if it is there, and if there are models to write, at least
+two for a split, they write the rows a forced scan would write for it. Regroup also
+removes the choices for folders inside the one being regrouped. Regroup only forgets
+the choice when a folder above is listed as one model, or the folder is missing or
+holds no model file. Trove believes a folder is missing or holds no model file only
+if the library root lists something and, below the root, the nearest folder above
+that is still there can be listed.
+
+An edit refuses, changing nothing, when a path the walk could not read is at or above
+an indexed file of that library. Below the chosen folder, "not found" counts as
+unreadable. Some failures refuse outright: the walk cannot read the chosen folder
+itself, a listing breaks off, or a folder that holds files has no readable time.
+Paths are compared as the index spells them (lossily, for a name that is not UTF-8),
+so a name that only shares its spelling with an indexed one refuses the edit too.
+Other unreadable paths are left out.
+Two folder models whose full paths have the same lossy spelling get the same id, so
+an edit that would list both is refused as a whole.
+
+An edit does not start while the same library is being scanned or edited. A rescan,
+Stop or eject that arrives before the edit takes the database to write stops it, and
+a change the watcher sees waits. An edit takes over from a picture repair. After an
+edit that was not stopped, a new repair starts, unless another job holds the library
+by then.
+
+Rows, search text and the choice change in one transaction. The walk, the grouping
+and the building of records run before the database lock. Rechecking, deleting and
+inserting run under it, so during a large edit everything else on the shared
+connection waits; search reads on its own. The window can stop responding for that
+time, because the commands that read the list run on the main thread. The limits on
+how long an edit holds the database are 1 s for the largest folder and 5 s for a
+whole library, measured on copies of an index held in memory; time on a real disk is
+not claimed.
+**Because:** Stored rows cannot give back files the scan never listed, such as the
+notes a split leaves out, so regrouping from rows would lose them. An automatic rule
+would regroup libraries people already have and force a reindex. Without a choice,
+grouping is unchanged.
+**Rejected:** Splitting a library root, or any folder, automatically, because it
+regroups what nobody asked to change. Rebuilding from stored rows while the drive is
+offline, because they lack those files and anything added since the last scan. A
+marker file in the library, which breaks "read-only, forever". A size cap, because it
+would refuse a case that needs a split most: a whole library listed as one model
+because of one stray picture or model file in its root.
+**Unsure about:** How long the pause lasts on a slow disk; the limits say nothing
+about it. Libraries that overlap: each has its own choices and its own claim, so a
+scan of one can run during an edit of the other. The edit refuses when a model it
+would list already belongs to another library, not merely because both list the same
+files. A mount inside the folder that has gone away: its empty mount point reads as
+an empty folder, so an edit that still has models to write drops what was listed
+from the mount, as a forced scan would.
+**Affects:** `split_folders` in `src-tauri/src/db.rs`; `index.rs`, `lib.rs` and
+`model.rs` beside it; `src/App.tsx`, `src/data/mock.ts`, `src/data/types.ts`,
+`src/lib/store.ts`, `src/lib/tauri.ts`, `src/screens/SplitFolder.tsx`,
+`src/screens/Detail.tsx`, `src/screens/Storage.tsx` and `src/styles/app.css`.
+
 ## 2026-12-27 — macOS builds are signed and notarized with a pinned Developer ID
 
 **Decision:** Release builds are signed with the maintainer's Developer ID and
@@ -517,4 +577,5 @@ Reasoning not recoverable from the repo. Fill these in when the context is fresh
   `macOSPrivateApi: true` — what did that private API buy, and what's the fallback
   if Apple closes it?
 - **A model = the shallowest directory holding a model file** — this grouping rule
-  drives `SCAN_VERSION` rebuilds. What did it beat?
+  drives `SCAN_VERSION` rebuilds. What did it beat? (For the per-folder exception,
+  see "A folder is split only by the user's choice…", 2026-12-29.)

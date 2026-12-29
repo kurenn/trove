@@ -35,6 +35,7 @@
 
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; flex-wrap: wrap; }
 .page-title { font-size: 30px; font-weight: 700; letter-spacing: -.015em; }
+.page-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: var(--r-sm); }
 .page-sub { color: var(--ink-2); font-size: 14px; margin-top: 5px; }
 
 /* parts list — contained scroll so big multi-part models don't run off the page */
@@ -408,7 +409,7 @@
 .empty { text-align: center; padding: 70px 20px; color: var(--ink-3); }
 .fade-in { animation: fadeIn .3s ease both; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
-.toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 12px 20px; border-radius: var(--r-md); font-size: 14px; font-weight: 600; z-index: 200; box-shadow: 0 12px 30px var(--shadow-color); display: flex; align-items: center; gap: 10px; }
+.toast { position: fixed; bottom: 24px; left: 50%; translate: -50% 0; width: max-content; max-width: min(560px, calc(100vw - 48px)); overflow-wrap: anywhere; background: var(--ink); color: var(--bg); padding: 12px 20px; border-radius: var(--r-md); font-size: 14px; font-weight: 600; z-index: 200; box-shadow: 0 12px 30px var(--shadow-color); display: flex; align-items: center; gap: 10px; }
 
 /* settings */
 .settings-grid { display: grid; grid-template-columns: 200px 1fr; gap: 30px; align-items: start; }

@@ -5,6 +5,7 @@
 import type {
   Creator, Collection, Model, ModelFile, Part, SavedSearch,
   Dataset, FileType, GeometryKey, Plate, PlatesResult, SlicerStatus, ProgramChoice,
+  SplitResult, RegroupResult, SplitLink, SplitFolderInfo, SplitMember,
 } from "./types";
 
 const CREATORS: Creator[] = [
@@ -165,6 +166,15 @@ const SAVED_SEARCHES: SavedSearch[] = [
   { id: "s3", name: "Editable STEP source", q: "step", tags: [], note: "" },
 ];
 
+/* The split-folder stand-in: one folder of the mock library, holding the trio. */
+const SPLIT_LIB = "l1";
+const SPLIT_LIB_NAME = "Main library";
+const TRIO_ID = "m10";
+const TRIO_REL = "hearth_home/succulent_planter_trio";
+const INDEX_CHANGED = "The index changed. Scan this library, then try again.";
+const SCANNING = "Trove is scanning this library. Try again when it finishes, or stop the scan first.";
+const DRIVE = "Trove can't read this folder right now. Check that the drive is connected and that Trove can read the folder, then try again.";
+
 type Probe = { found: boolean; reason: string | null };
 type MockState = {
   slicerApp: string;
@@ -177,6 +187,20 @@ type MockState = {
   noProject: boolean;
   noSliceable: boolean;
   calls: Record<string, number>;
+  /** Split choices of the mock library, as folder paths below its root. */
+  splits: string[];
+  /** `?split=`: how the trio's choice stands. "empty" lists nothing from the
+      folder; "dormant" has a folder above that holds it, so it has no effect. */
+  splitShape: string | null;
+  /** `?splitHidden=`: files the preview says a split would leave unlisted. */
+  splitHidden: number;
+  /** `?mockSplit=`: "drive" refuses, "stale" fails the read after an edit once,
+      "slow" holds the edit and that read. */
+  splitCase: string | null;
+  /** An edit was made and no read has followed it. */
+  unread: boolean;
+  /** The trio's row as a split took it off the list, for regroup to put back. */
+  takenOff: Model | null;
 };
 type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: ReadonlyDeep<T[K]> } : T;
 
@@ -212,6 +236,8 @@ function seedFrom(params: URLSearchParams): MockState {
     for (const role of Object.keys(picked)) pickResults[role] = "cancel";
   }
   const delay = Number(params.get("mockDelay"));
+  const split = params.get("split");
+  const hidden = Number(params.get("splitHidden") ?? 2);
   return {
     slicerApp: missing || unavailable ? "orca" : slicer || "bambu",
     probe: { bambu: { found: true, reason: null }, orca: { found: !orcaReason, reason: orcaReason } },
@@ -219,6 +245,9 @@ function seedFrom(params: URLSearchParams): MockState {
     delay: Number.isFinite(delay) && delay > 0 ? delay : 0,
     fail: params.get("mockFail"), launchFail: params.get("launch") === "fail",
     noProject: params.get("nomodelproject") === "1", noSliceable: params.get("nosliceable") === "1", calls: {},
+    splits: !split ? [] : split === "nested" ? [TRIO_REL, `${TRIO_REL}/large`] : [TRIO_REL],
+    splitShape: split, splitHidden: Number.isFinite(hidden) && hidden >= 0 ? hidden : 2,
+    splitCase: params.get("mockSplit"), unread: false, takenOff: null,
   };
 }
 
@@ -258,7 +287,7 @@ export function mockSetDefer(fn?: (ms: number) => Promise<void>): void {
 }
 async function waitFor(s: MockState, api: string): Promise<void> {
   if (s.delay) await defer(s.delay);
-  if (s.fail === api) throw `Mock failure: ${api}`;
+  if (s.fail === api) throw api === "splitFolder" || api === "regroupFolder" ? SCANNING : `Mock failure: ${api}`;
 }
 async function status(s: MockState): Promise<SlicerStatus> {
   const { SLICERS, slicerId } = await import("./dataset");
@@ -320,6 +349,123 @@ export const MOCK_DATASET: Dataset = {
     filament: MODELS.reduce((n, m) => n + (m.filament ?? 0), 0),
   },
 };
+
+/* ── Split folders (browser mode): the trio's three parts can be listed apart ── */
+
+const folderName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1) || SPLIT_LIB_NAME;
+const below = (rel: string, folder: string) => rel !== folder && (folder === "" || rel.startsWith(folder + "/"));
+const trioLink = (): SplitLink => ({ lib: SPLIT_LIB, rel: TRIO_REL, name: folderName(TRIO_REL) });
+
+/** One model per part of the trio; new ids, so no mark or collection carries over. */
+function trioMembers(): Model[] {
+  const trio = MODELS.find((m) => m.id === TRIO_ID)!;
+  return trio.parts.map((part, i) => ({
+    ...trio, id: `${TRIO_ID}-s${i}`, name: part.name, parts: [part], extras: [], files: part.files,
+    volume: undefined, filament: undefined, printTime: undefined, makes: undefined,
+    liked: false, printStatus: undefined, splitOf: trioLink(),
+  }));
+}
+
+/** `data` with the mock's split choices applied. Returns a new dataset and edits
+    neither `data` nor the fixtures; rows already in `data` keep their edits, and
+    the trio's row is kept while a split has it off the list. */
+export function mockSplitDataset(data: Dataset): Dataset {
+  const s = state();
+  const members = trioMembers();
+  const trio = MODELS.find((m) => m.id === TRIO_ID)!;
+  const mine = new Set([TRIO_ID, ...members.map((m) => m.id)]);
+  const had = data.MODELS.filter((m) => mine.has(m.id));
+  const now = (row: Model) => had.find((m) => m.id === row.id) ?? row;
+  const split = s.splits.includes(TRIO_REL);
+  const preview = { lib: SPLIT_LIB, models: members.length, hidden: s.splitHidden };
+  const whole = had.find((m) => m.id === TRIO_ID) ?? s.takenOff ?? trio;
+  const rows = !split
+    ? [{ ...whole, splitPreview: preview }]
+    : s.splitShape === "dormant" ? [{ ...whole, splitPreview: undefined }]
+    : s.splitShape === "empty" ? [] : members.map(now);
+  if (!rows.some((m) => m.id === TRIO_ID)) s.takenOff = whole;
+
+  const others = data.MODELS.filter((m) => !mine.has(m.id));
+  // Where the trio stood, or before the fixture that followed it.
+  const first = data.MODELS.findIndex((m) => mine.has(m.id));
+  const after = others.findIndex((m) => m.id === "m11");
+  const at = first >= 0 ? first : after >= 0 ? after : others.length;
+  const change = (of: (m: Model) => number) =>
+    rows.reduce((n, m) => n + of(m), 0) - had.reduce((n, m) => n + of(m), 0);
+  return {
+    ...data,
+    MODELS: [...others.slice(0, at), ...rows, ...others.slice(at)],
+    CREATORS: data.CREATORS.map((c) => (c.id === trio.creator ? { ...c, models: c.models + change(() => 1) } : c)),
+    COLLECTIONS: data.COLLECTIONS.map((c) =>
+      c.id === trio.collection ? { ...c, count: (c.count ?? 0) + change(() => 1) } : c),
+    stats: {
+      ...data.stats,
+      models: data.stats.models + change(() => 1),
+      files: data.stats.files + change((m) => m.files.length),
+      filament: data.stats.filament + change((m) => m.filament ?? 0),
+    },
+  };
+}
+
+/** A split or regroup command: the seeded delay, failure or refusal. */
+async function editCommand(api: "splitFolder" | "regroupFolder"): Promise<MockState> {
+  const s = invoked(api);
+  if (s.splitCase === "slow") await defer(4000);
+  await waitFor(s, api);
+  if (s.splitCase === "drive") throw DRIVE;
+  return s;
+}
+
+export async function mockSplitFolder(lib: string, modelId: string): Promise<SplitResult> {
+  const s = await editCommand("splitFolder");
+  if (lib !== SPLIT_LIB || modelId !== TRIO_ID || s.splits.includes(TRIO_REL)) throw INDEX_CHANGED;
+  s.splits = [...s.splits, TRIO_REL];
+  s.splitShape = null;
+  s.unread = true;
+  return { lib, rel: TRIO_REL, outcome: "done", models: trioMembers().length };
+}
+
+export async function mockRegroupFolder(lib: string, rel: string): Promise<RegroupResult> {
+  const s = await editCommand("regroupFolder");
+  if (lib !== SPLIT_LIB || !s.splits.includes(rel)) throw INDEX_CHANGED;
+  // A choice without effect, or one inside the split, is only forgotten.
+  const forgotten = rel !== TRIO_REL || s.splitShape === "dormant";
+  s.splits = s.splits.filter((r) => r !== rel && !below(r, rel));
+  s.unread = true;
+  return forgotten
+    ? { lib, rel, outcome: "forgotten", models: 0 }
+    : { lib, rel, outcome: "done", models: 1, modelId: TRIO_ID };
+}
+
+/** The dataset read that follows a mock edit. */
+export async function mockSplitRead(): Promise<void> {
+  const s = state();
+  if (!s.unread) return;
+  s.unread = false;
+  if (s.splitCase === "slow") await defer(2000);
+  if (s.splitCase === "stale") {
+    s.splitCase = null;
+    throw "Mock failure: read after edit";
+  }
+}
+
+export async function mockListSplitFolders(): Promise<SplitLink[]> {
+  const s = invoked("listSplitFolders"); await waitFor(s, "listSplitFolders");
+  return s.splits.map((rel) => ({ lib: SPLIT_LIB, rel, name: folderName(rel) }));
+}
+
+export async function mockGetSplitFolder(lib: string, rel: string): Promise<SplitFolderInfo> {
+  const s = invoked("getSplitFolder"); await waitFor(s, "getSplitFolder");
+  if (lib !== SPLIT_LIB || !s.splits.includes(rel)) {
+    return { lib, rel, name: "", state: "gone", inner: 0, members: [] };
+  }
+  const dormant = rel === TRIO_REL && s.splitShape === "dormant";
+  const members: SplitMember[] = rel !== TRIO_REL || dormant || s.splitShape === "empty"
+    ? []
+    : trioMembers().map((m) => ({ id: m.id, rel: m.files[0].name, kind: "file" }));
+  const inner = s.splits.filter((r) => below(r, rel)).length;
+  return { lib, rel, name: folderName(rel), state: dormant ? "dormant" : "active", inner, members };
+}
 
 /* ── Dev-only mock plates (browser mode; the Tauri build reads real projects) ── */
 

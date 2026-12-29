@@ -1,7 +1,7 @@
 /* tauri.ts — thin bridge to the Rust backend. In a plain browser (dev/preview
    without Tauri) isTauri is false and callers fall back to mock data. */
 
-import type { Dataset, Library, ScanOptions, QuickResults, Model, PrintStatus, PlatesResult, SlicerStatus, ProgramChoice } from "../data/types";
+import type { Dataset, Library, ScanOptions, QuickResults, Model, PrintStatus, PlatesResult, SlicerStatus, ProgramChoice, SplitResult, RegroupResult, SplitLink, SplitFolderInfo } from "../data/types";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -38,6 +38,12 @@ export const api = {
   /** Mark one plate (1-based `plate`) of a .3mf project printed or not. */
   setPlatePrinted: (path: string, plate: number, printed: boolean) =>
     invoke<void>("set_plate_printed", { path, plate, printed }),
+  /** List a folder model's contents as separate models. Rejects with a user-facing string. */
+  splitFolder: (lib: string, modelId: string) => invoke<SplitResult>("split_folder", { lib, modelId }),
+  /** Undo a split (or only forget it). Rejects with a user-facing string. */
+  regroupFolder: (lib: string, rel: string) => invoke<RegroupResult>("regroup_folder", { lib, rel }),
+  listSplitFolders: () => invoke<SplitLink[]>("list_split_folders"),
+  getSplitFolder: (lib: string, rel: string) => invoke<SplitFolderInfo>("get_split_folder", { lib, rel }),
   listLibraries: () => invoke<Library[]>("list_libraries"),
   addLibrary: (path: string, name: string | null, options: ScanOptions) =>
     invoke<Library[]>("add_library", { path, name, options }),

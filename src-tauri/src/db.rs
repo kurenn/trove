@@ -114,6 +114,15 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(file_path, plate)
         );
 
+        -- Folders the user split, by path below the library root ('/' between
+        -- components, '' for the root). No foreign key: a choice outlives its library
+        -- row, so adding the same path again restores it.
+        CREATE TABLE IF NOT EXISTS split_folders (
+            library_id TEXT NOT NULL,
+            rel_path   TEXT NOT NULL,
+            PRIMARY KEY(library_id, rel_path)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_models_library ON models(library_id);
         CREATE INDEX IF NOT EXISTS idx_files_model    ON files(model_id);
         CREATE INDEX IF NOT EXISTS idx_tags_model     ON tags(model_id);
