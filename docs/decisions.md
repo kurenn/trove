@@ -576,6 +576,7 @@ Reasoning not recoverable from the repo. Fill these in when the context is fresh
 - **Two windows** (`main` + transparent always-on-top `launcher`) requiring
   `macOSPrivateApi: true` — what did that private API buy, and what's the fallback
   if Apple closes it?
-- **A model = the shallowest directory holding a model file** — this grouping rule
-  drives `SCAN_VERSION` rebuilds. What did it beat? (For the per-folder exception,
+- **A model = the shallowest directory directly holding a model file or an image**
+  (dropped when there is no model file in it at all) — this grouping rule drives
+  `SCAN_VERSION` rebuilds. What did it beat? (For the per-folder exception,
   see "A folder is split only by the user's choice…", 2026-12-29.)

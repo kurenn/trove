@@ -66,10 +66,15 @@ Data lives at `~/Library/Application Support/io.spoolr.trove/trove.db`; thumbnai
 - Scans run on a **background thread holding NO DB lock** during the walk; writes go in
   short batched transactions (lock released between). The DB mutex is global — long work
   under it freezes the whole app.
-- Two-phase scan: `collect_tree` (parallel) → `group_models` → incremental upsert. A
-  **model** = the shallowest directory holding a "model file" (printable OR `.blend`);
-  a directory of only subfolders is a **container** (creator/tier). Bump `SCAN_VERSION`
-  when grouping logic changes (forces a one-time rebuild on next scan).
+- Two-phase scan: `collect_tree` (parallel) → `group_split` → incremental upsert. A
+  **model** = the shallowest directory directly holding a "model file" (printable OR
+  `.blend`) or an image, with everything below it; it is dropped when there is no model
+  file in it at all. A directory with neither loose in it is a **container**
+  (creator/tier). A folder the user split (`split_folders`) is not a model: its
+  subfolders group by the same rule, and its own loose files become one model per file
+  name without extension (below a folder that is still one model, a split has no
+  effect). Bump `SCAN_VERSION` when grouping logic changes (forces a one-time rebuild
+  on next scan).
 - **Network mounts (SMB/NFS): never auto-watch** — FSEvents over SMB fires phantom
   events that loop the scanner. Detect via `is_network_path`: `statfs` on macOS, the
   `/proc/self/mountinfo` fstype on Linux (GVFS/FUSE defeats `statfs`); Windows unimplemented.
