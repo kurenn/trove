@@ -4,7 +4,7 @@
 
 import { useApp } from "../lib/store";
 import { fmtNum } from "../lib/format";
-import type { Dataset, Model, ModelFile, Plate, Filters, GeometryKey, Library, PrintStatus } from "./types";
+import type { Dataset, Model, ModelFile, Part, Plate, Filters, GeometryKey, Library, PrintStatus } from "./types";
 
 /** Reactive hook — re-renders when the dataset changes (mock → Rust index). */
 export const useDataset = (): Dataset => useApp((s) => s.data);
@@ -107,6 +107,71 @@ export function plateProject(m: Model, selectedFiles: ModelFile[] = []): ModelFi
   const isProject = (f: ModelFile) => f.type.toLowerCase() === "3mf";
   return selectedFiles.find(isProject) ?? m.files.find(isProject);
 }
+/** What identifies a file on the page: its path, or its name when it has none. */
+export const fileKey = (f: ModelFile) => f.path || f.name;
+
+export type Dims = { w: number; d: number; h: number };
+
+/** The key the page opens on: the first file of the first STL-headed part, else
+    of the first part. A part without files goes by its id. */
+export function defaultKey(parts: Part[]): string | null {
+  const part = parts.find((p) => p.files[0]?.type.toLowerCase() === "stl") ?? parts[0];
+  if (!part) return null;
+  const file = part.files[0];
+  return file ? fileKey(file) : part.id;
+}
+
+/** The part and file a key stands for. A null or unknown key stands for the
+    default; the returned key is the one actually resolved. */
+export function resolve(parts: Part[], key: string | null): { partIndex: number; file: ModelFile | undefined; key: string | null } {
+  const find = (wanted: string | null) => {
+    if (wanted === null) return null;
+    for (const [partIndex, part] of parts.entries()) {
+      if (!part.files.length) {
+        if (part.id === wanted) return { partIndex, file: undefined, key: wanted };
+        continue;
+      }
+      const file = part.files.find((f) => fileKey(f) === wanted);
+      if (file) return { partIndex, file, key: wanted };
+    }
+    return null;
+  };
+  return find(key) ?? find(defaultKey(parts)) ?? { partIndex: 0, file: undefined, key: null };
+}
+
+/** The key after a row is clicked: the current row keeps its file. */
+export function pickRow(parts: Part[], currentKey: string | null, row: number): string | null {
+  return resolve(parts, currentKey).partIndex === row ? currentKey : defaultKey([parts[row]]);
+}
+
+/** Whether the page shows another model, or newly hydrated parts. */
+export function needsReset(previous: [string, Part[] | undefined], id: string, hydratedParts: Part[] | undefined): boolean {
+  return previous[0] !== id || previous[1] !== hydratedParts;
+}
+
+/** A live measurement belongs to one file, so it goes when the file changes. */
+export function dimsAfterPick(currentKey: string | null, nextKey: string | null, measured: Dims | null): Dims | null {
+  return currentKey === nextKey ? measured : null;
+}
+
+/** Resolve the viewer and handoff targets from the chosen file, with the existing program and project fallbacks. */
+export function targets(m: Model, part: Part, chosen: ModelFile | undefined, requirePath: boolean): {
+  view: ModelFile | undefined;
+  reveal: string | undefined;
+  slicer: ModelFile | null;
+  cad: ModelFile | null;
+  plates: ModelFile | undefined;
+} {
+  const selection = chosen ? [chosen] : [];
+  return {
+    view: chosen,
+    reveal: chosen?.path,
+    slicer: slicerFile(m, selection, requirePath),
+    cad: cadFile(m, selection, requirePath),
+    plates: plateProject(m, chosen ? [chosen, ...part.files] : part.files),
+  };
+}
+
 export const plateLabel = (p: Plate) => p.name || `Plate ${p.index}`;
 export const plateAriaLabel = (p: Plate) => p.name ? `${p.name}, plate ${p.index}` : `Plate ${p.index}`;
 export const platesSummary = (plates: Plate[]): string | null =>
