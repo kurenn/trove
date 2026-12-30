@@ -344,7 +344,11 @@
 .part-row:hover { border-color: var(--ink-3); }
 .part-row.active { border-color: var(--accent); background: var(--accent-soft); }
 .part-thumb { width: 46px; height: 46px; border-radius: var(--r-sm); aspect-ratio: 1; flex-shrink: 0; }
-.viewer-part-label { position: absolute; top: 14px; right: 14px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--ink); background: color-mix(in srgb, var(--surface) 80%, transparent); padding: 5px 11px; border-radius: 999px; backdrop-filter: blur(8px); z-index: 3; }
+/* Format menu under the selected part; the padding keeps its focus ring inside the scrolling list. */
+.part-format { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 0 3px 3px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.part-format select.input { width: 100%; min-width: 0; height: 32px; font-size: 13px; }
+.viewer-part-label { position: absolute; top: 14px; right: 14px; display: inline-flex; align-items: center; gap: 6px; max-width: max(150px, calc(100% - 276px)); overflow-wrap: anywhere; font-size: 12px; font-weight: 700; color: var(--ink); background: color-mix(in srgb, var(--surface) 80%, transparent); padding: 5px 11px; border-radius: 14px; backdrop-filter: blur(8px); z-index: 3; }
+.viewer-part-label svg { flex-shrink: 0; }
 .file-ico { width: 38px; height: 38px; border-radius: var(--r-sm); background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; font-family: var(--font-mono); font-weight: 700; font-size: 11px; flex-shrink: 0; text-transform: uppercase; }
 .file-name { font-weight: 600; font-size: 13.5px; }
 .file-sub { font-size: 12px; color: var(--ink-3); font-family: var(--font-mono); }

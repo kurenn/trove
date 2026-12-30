@@ -2204,32 +2204,72 @@ fn set_name_override(conn: &Connection, kind: &str, id: &str, name: &str) -> rus
 }
 
 // ── dataset assembly ─────────────────────────────────────────────────────────
-/// Build the **slim** grid dataset: every model with only card-facing fields. The
-/// heavy `files`/`parts`/`extras`/`folder`/`desc` are left empty and hydrated on
-/// demand by `get_model`. Per-model file/tag scans are replaced by two batched
-/// GROUP BY queries, so this is O(queries)=~3 instead of the old 2×N (a big win on
-/// multi-thousand-model libraries — and a much smaller IPC payload to the webview).
-fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
-    let mut models: Vec<Model> = Vec::new();
+/// The key is the stored path through the leaf stem. Cut text rather than using
+/// `std::path` because Windows paths can also be read on other systems.
+fn part_key<'a>(path: &'a str, name: &str) -> &'a str {
+    let Some(prefix) = path.strip_suffix(name) else { return path };
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => &path[..prefix.len() + dot],
+        _ => path,
+    }
+}
 
-    // Batched per-model file facts: distinct types (for client-side faceting) and
-    // the printable-part count (for the card badge) — one query for the whole table.
+fn format_rank(kind: &str) -> u8 {
+    match kind {
+        "stl" => 0, "obj" => 1, "3mf" => 2, "step" | "stp" => 3, _ => 4,
+    }
+}
+
+fn compare_part_files(a: &ModelFile, b: &ModelFile) -> std::cmp::Ordering {
+    format_rank(&a.ftype).cmp(&format_rank(&b.ftype))
+        .then_with(|| a.size.cmp(&b.size))
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+fn file_facts(conn: &Connection) -> rusqlite::Result<HashMap<String, (Vec<String>, u32)>> {
+    // Batched distinct types for client-side faceting; counts are filled below.
     let mut agg: HashMap<String, (Vec<String>, u32)> = HashMap::new();
     {
         let mut astmt = conn.prepare(
-            "SELECT model_id, group_concat(DISTINCT type),
-                    SUM(CASE WHEN is_part THEN 1 ELSE 0 END)
+            "SELECT model_id, group_concat(DISTINCT type)
              FROM files GROUP BY model_id",
         )?;
         let arows = astmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         for row in arows.flatten() {
-            let (mid, types, parts) = row;
+            let (mid, types) = row;
             let tv: Vec<String> = types.map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
-            agg.insert(mid, (tv, parts as u32));
+            agg.insert(mid, (tv, 0));
         }
     }
+    {
+        let mut stmt = conn.prepare("SELECT model_id,path,name FROM files WHERE is_part<>0 ORDER BY model_id")?;
+        let mut rows = stmt.query([])?;
+        let mut current = String::new();
+        let mut keys = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let mid = row.get_ref(0)?.as_str()?;
+            let path = row.get_ref(1)?.as_str()?;
+            let name = row.get_ref(2)?.as_str()?;
+            if mid != current {
+                if let Some(facts) = agg.get_mut(&current) { facts.1 = keys.len() as u32; }
+                keys.clear();
+                current.clear();
+                current.push_str(mid);
+            }
+            keys.insert(part_key(path, name).to_owned());
+        }
+        if let Some(facts) = agg.get_mut(&current) { facts.1 = keys.len() as u32; }
+    }
+    Ok(agg)
+}
+
+/// Build the slim grid with batched file facts and tags, without per-model queries.
+/// Files, parts and extras are empty here and filled by `get_model`.
+fn build_dataset(conn: &Connection) -> rusqlite::Result<Dataset> {
+    let mut models: Vec<Model> = Vec::new();
+    let mut agg = file_facts(conn)?;
 
     // Batched tags for all models in one query.
     let mut tagmap: HashMap<String, Vec<String>> = HashMap::new();
@@ -2949,7 +2989,7 @@ fn build_model_full(conn: &Connection, id: &str) -> rusqlite::Result<Option<Mode
 
     // files → parts / extras (the per-model scan, run for a single model here).
     let mut fstmt = conn.prepare(
-        "SELECT name, type, size, path, is_part, geometry, color FROM files WHERE model_id=?1",
+        "SELECT name, type, size, path, is_part, geometry, color FROM files WHERE model_id=?1 ORDER BY id",
     )?;
     let frows = fstmt.query_map(params![id], |r| {
         Ok((
@@ -2962,15 +3002,24 @@ fn build_model_full(conn: &Connection, id: &str) -> rusqlite::Result<Option<Mode
     let mut parts: Vec<Part> = Vec::new();
     let mut extras: Vec<ModelFile> = Vec::new();
     let mut file_types: Vec<String> = Vec::new();
-    let mut pidx = 0;
+    let mut indices: HashMap<String, usize> = HashMap::new();
     for fr in frows {
         let (fname, ftype, size, path, is_part, fgeo, fcol) = fr?;
         if !file_types.contains(&ftype) { file_types.push(ftype.clone()); }
+        let key = part_key(&path, &fname).to_owned();
         let mf = ModelFile { name: fname.clone(), ftype: ftype.clone(), size, path: Some(path) };
         files.push(mf.clone());
         if is_part {
-            parts.push(Part { id: format!("{}-p{}", id, pidx), name: stem_of(&fname), geometry: fgeo, color: fcol, files: vec![mf] });
-            pidx += 1;
+            if let Some(&idx) = indices.get(&key) {
+                let part = &mut parts[idx];
+                let at = part.files.partition_point(|f| compare_part_files(f, &mf).is_le());
+                if at == 0 { part.geometry = fgeo; part.color = fcol; }
+                part.files.insert(at, mf);
+            } else {
+                let idx = parts.len();
+                indices.insert(key, idx);
+                parts.push(Part { id: format!("{}-p{}", id, idx), name: stem_of(&fname), geometry: fgeo, color: fcol, files: vec![mf] });
+            }
         } else {
             extras.push(mf);
         }
@@ -4364,6 +4413,336 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         assert!(libs.iter().find(|l| l.id == "lib2").unwrap().stale);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_folder_formats_share_a_part_and_extras_stay_separate() {
+        let (_temp, root, db) = scan_fixture("format_parts");
+        tree(&root, &["model/arm.stl", "model/arm.3mf", "model/arm.step", "model/base.stl", "model/sub/arm.stl"]);
+        scan(&db, &root, false).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let dataset = build_dataset(&conn).unwrap();
+            assert_eq!(dataset.models.len(), 1);
+            let card = &dataset.models[0];
+            assert_eq!(card.parts_count, 3);
+            assert_eq!(build_model_full(&conn, &card.id).unwrap().unwrap().parts_count, 3);
+        }
+        tree(&root, &["model/arm.png", "model/arm.blend"]);
+        scan(&db, &root, true).unwrap();
+        let conn = db.lock().unwrap();
+        let dataset = build_dataset(&conn).unwrap();
+        assert_eq!(dataset.models.len(), 1);
+        let card = &dataset.models[0];
+        assert_eq!(card.file_count, 7);
+        let full = build_model_full(&conn, &card.id).unwrap().unwrap();
+        assert_eq!(full.files.len(), 7);
+        assert_eq!(full.extras.len(), 2);
+        assert!(full.parts.iter().flat_map(|p| &p.files).all(|f| !f.name.ends_with(".png") && !f.name.ends_with(".blend")));
+        assert_eq!(card.parts_count, 3, "card must count distinct parts");
+        assert_eq!(full.parts_count, 3, "page must count distinct parts");
+        assert_eq!(full.parts.iter().map(|p| p.files.len()).sum::<usize>(), 5);
+    }
+
+    #[test]
+    fn distinct_stems_and_versions_remain_distinct() {
+        let (_temp, root, db) = scan_fixture("distinct_stems");
+        tree(&root, &["model/Arm.stl", "model/Arm.obj", "model/arm.stl", "model/arm.obj", "model/arm_v1.stl", "model/arm_v2.stl", "model/arm (2).stl", "model/arm.gcode.3mf"]);
+        scan(&db, &root, false).unwrap();
+        let conn = db.lock().unwrap();
+        let ds = build_dataset(&conn).unwrap();
+        let full = build_model_full(&conn, &ds.models[0].id).unwrap().unwrap();
+        let mut names: Vec<_> = full.parts.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Arm", "arm", "arm (2)", "arm.gcode", "arm_v1", "arm_v2"]);
+        assert_eq!(ds.models[0].parts_count, 6);
+    }
+
+    #[test]
+    fn part_key_obeys_leaf_boundaries_on_any_host() {
+        let cases = [
+            ("x", "x", "x"), (".x", ".x", ".x"), ("x.", "x.", "x"),
+            (".x.y", ".x.y", ".x"), ("x.a.b", "x.a.b", "x.a"),
+            ("d.v/x", "x", "d.v/x"), ("d.v/y", "y", "d.v/y"),
+            (r"C:\d.v\猫.a.stl", "猫.a.stl", r"C:\d.v\猫.a"),
+            (r"C:\d.v\猫.a.obj", "猫.a.obj", r"C:\d.v\猫.a"),
+            ("d.v/other.stl", "wrong.stl", "d.v/other.stl"),
+        ];
+        assert_eq!(cases.len(), 10);
+        let failures: Vec<_> = cases.iter().filter_map(|(path, name, expected)| {
+            let actual = part_key(path, name);
+            (actual != *expected).then(|| format!("{path}: expected {expected}, got {actual}"))
+        }).collect();
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    fn insert_format_row(conn: &Connection, model: &str, name: &str, kind: &str, size: i64, path: &str, part: bool) {
+        conn.execute("INSERT INTO files (model_id,name,type,size,path,is_part,geometry,color) VALUES (?1,?2,?3,?4,?5,?6,?2,?2)", params![model, name, kind, size, path, part]).unwrap();
+    }
+
+    #[test]
+    fn counts_are_per_model_and_empty_models_count_zero() {
+        let (_temp, _root, db) = scan_fixture("format_counts");
+        let conn = db.lock().unwrap();
+        for id in ["a", "b", "c", "z"] {
+            conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES (?1,'lib',?1,?1)", params![id]).unwrap();
+        }
+        insert_format_row(&conn, "a", "x.stl", "stl", 1, "/d/x.stl", true);
+        insert_format_row(&conn, "z", "x.stl", "stl", 1, "/d/x.stl", true);
+        insert_format_row(&conn, "a", "x.obj", "obj", 1, "/d/x.obj", true);
+        insert_format_row(&conn, "z", "x.obj", "obj", 1, "/d/x.obj", true);
+        insert_format_row(&conn, "a", "y.stl", "stl", 1, "/d/y.stl", true);
+        insert_format_row(&conn, "c", "note.txt", "txt", 1, "/d/note.txt", false);
+        let ds = build_dataset(&conn).unwrap();
+        for (id, count) in [("a", 2), ("b", 0), ("c", 0), ("z", 1)] {
+            let card = ds.models.iter().find(|m| m.id == id).unwrap();
+            let full = build_model_full(&conn, id).unwrap().unwrap();
+            assert_eq!(card.parts_count, count, "card {id}");
+            assert_eq!(full.parts_count, count, "page {id}");
+            if count == 0 { assert_eq!(full.parts[0].files.len(), 0); }
+        }
+    }
+
+    #[test]
+    fn folders_differing_only_in_case_stay_separate() {
+        let (_temp, _root, db) = scan_fixture("format_folder_case");
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES ('m','lib','m','/d')", []).unwrap();
+        insert_format_row(&conn, "m", "x.stl", "stl", 1, "/d/A/x.stl", true);
+        insert_format_row(&conn, "m", "x.obj", "obj", 1, "/d/a/x.obj", true);
+        assert_eq!(build_dataset(&conn).unwrap().models[0].parts_count, 2);
+        assert_eq!(build_model_full(&conn, "m").unwrap().unwrap().parts_count, 2);
+    }
+
+    #[test]
+    fn an_unreadable_part_row_fails_the_grid() {
+        let (_temp, _root, db) = scan_fixture("format_bad_row");
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES ('m','lib','m','/d')", []).unwrap();
+        conn.execute("INSERT INTO files (model_id,name,type,path,is_part) VALUES ('m','x.stl','stl',x'ff',1)", []).unwrap();
+        assert!(build_dataset(&conn).is_err());
+    }
+
+    #[test]
+    fn part_members_sort_by_format_size_and_name() {
+        let (_temp, _root, db) = scan_fixture("format_order");
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES ('m','lib','m','/d')", []).unwrap();
+        for (name, kind, size) in [("x.foo", "foo", 1), ("x.stp", "stp", 1), ("x.step", "step", 1), ("x.3mf", "3mf", 1), ("x.OBJ", "obj", 9), ("x.obj", "obj", 1), ("x.stl", "stl", 9), ("x.STL", "stl", 2), ("x.Stl", "stl", 2)] {
+            insert_format_row(&conn, "m", name, kind, size, &format!("/d/{name}"), true);
+        }
+        let full = build_model_full(&conn, "m").unwrap().unwrap();
+        assert_eq!(full.parts.len(), 1);
+        let part = &full.parts[0];
+        assert_eq!(part.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["x.STL", "x.Stl", "x.stl", "x.obj", "x.OBJ", "x.3mf", "x.step", "x.stp", "x.foo"]);
+        assert_eq!(part.color, "x.STL");
+        assert_eq!(part.geometry, "x.STL");
+    }
+
+    #[test]
+    fn same_type_members_are_not_discarded() {
+        let (_temp, _root, db) = scan_fixture("format_duplicates");
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder) VALUES ('m','lib','m','/d')", []).unwrap();
+        for (name, size) in [("x.STL", 9), ("x.stl", 2), ("x.Stl", 2)] {
+            insert_format_row(&conn, "m", name, "stl", size, &format!("/d/{name}"), true);
+        }
+        let full = build_model_full(&conn, "m").unwrap().unwrap();
+        assert_eq!(full.parts.len(), 1);
+        let files = &full.parts[0].files;
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["x.Stl", "x.stl", "x.STL"]);
+        assert_eq!(files.iter().map(|f| (f.size, f.ftype.as_str())).collect::<Vec<_>>(), vec![(2, "stl"), (2, "stl"), (9, "stl")]);
+        assert_eq!(files.iter().map(|f| f.path.as_deref().unwrap()).collect::<Vec<_>>(), vec!["/d/x.Stl", "/d/x.stl", "/d/x.STL"]);
+        let native_path = &stl_thumb_candidates(&conn, "lib").unwrap()[0].1;
+        let native_size: u64 = conn.query_row("SELECT size FROM files WHERE path=?1", params![native_path], |r| r.get(0)).unwrap();
+        assert_eq!(native_size, files[0].size);
+    }
+
+    #[test]
+    fn hydration_order_does_not_depend_on_sqlite_unordered_reads() {
+        let (_temp, _root, db) = scan_fixture("format_stable_order");
+        let conn = db.lock().unwrap();
+        conn.execute("INSERT INTO models (id,library_id,name,folder,file_count,total_size) VALUES ('m','lib','m','/d',4,10)", []).unwrap();
+        for (name, kind, size, part) in [("b.obj", "obj", 1, true), ("b.stl", "stl", 3, true), ("a.stl", "stl", 2, true), ("note.txt", "txt", 4, false)] {
+            insert_format_row(&conn, "m", name, kind, size, &format!("/d/{name}"), part);
+        }
+        for reverse in [false, true] {
+            conn.pragma_update(None, "reverse_unordered_selects", reverse).unwrap();
+            let full = build_model_full(&conn, "m").unwrap().unwrap();
+            assert_eq!(full.parts.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect::<Vec<_>>(), vec![("m-p0", "b"), ("m-p1", "a")]);
+            assert_eq!(full.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["b.obj", "b.stl", "a.stl", "note.txt"]);
+            assert_eq!(full.extras[0].name, "note.txt");
+            assert_eq!((full.file_count, full.total_size), (4, 10));
+            let card = build_dataset(&conn).unwrap().models.into_iter().find(|m| m.id == "m").unwrap();
+            for t in [&full.file_types, &card.file_types] { let mut t = t.clone(); t.sort(); assert_eq!(t, ["obj", "stl", "txt"]); }
+            assert!(card.parts.is_empty() && card.files.is_empty() && card.extras.is_empty());
+        }
+    }
+
+    #[test]
+    fn flat_files_remain_searchable_and_keep_split_preview() {
+        let (_temp, root, db) = scan_fixture("format_search");
+        tree(&root, &["model/arm.stl", "model/arm.obj"]);
+        scan(&db, &root, false).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let card = build_dataset(&conn).unwrap().models.remove(0);
+            let full = build_model_full(&conn, &card.id).unwrap().unwrap();
+            assert_eq!(full.parts_count, 1);
+            assert!(full.tags.iter().any(|tag| tag == "multi-part"));
+            assert_eq!(full.files.len(), 2);
+            rebuild_fts(&conn).unwrap();
+            for name in ["arm.stl", "arm.obj"] {
+                let ids = quick_file_ids(&conn, name).unwrap();
+                assert!(ids.iter().any(|id| quick_file_by_id(&conn, *id).unwrap().path.ends_with(name)));
+            }
+        }
+        tree(&root, &["model/base.stl"]);
+        scan(&db, &root, true).unwrap();
+        let conn = db.lock().unwrap();
+        let card = build_dataset(&conn).unwrap().models.remove(0);
+        let full = build_model_full(&conn, &card.id).unwrap().unwrap();
+        assert_eq!(full.files.len(), 3);
+        let context = read_split_context(&conn, &full).unwrap().unwrap();
+        assert_eq!(split_preview(&context, &full).unwrap().models, 2);
+        assert_eq!(full.parts_count, 2);
+    }
+
+    fn formats_probe(path: &Path, timing_gate: bool, report: &mut Vec<String>) -> Result<(), &'static str> {
+        use std::time::Instant;
+        let fail = |_: rusqlite::Error| "database error";
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
+        let dataset = build_dataset(&conn).map_err(fail)?;
+        if dataset.models.is_empty() { return Err("empty database"); }
+        let model_count: usize = conn.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).map_err(fail)?;
+        if dataset.models.len() != model_count { return Err("model coverage mismatch"); }
+        let mut search_rows = HashMap::<(i64, String), usize>::new();
+        {
+            let mut stmt = conn.prepare("SELECT CAST(ref_id AS INTEGER),text FROM search_fts WHERE kind='file'").map_err(fail)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?;
+            for row in rows { *search_rows.entry(row.map_err(fail)?).or_default() += 1; }
+        }
+        let mut checked_files = 0usize;
+        for card in &dataset.models {
+            let full = build_model_full(&conn, &card.id).map_err(fail)?.ok_or("missing model")?;
+            let mut stmt = conn.prepare("SELECT id,name,type,size,path,is_part FROM files WHERE model_id=?1 ORDER BY id").map_err(fail)?;
+            let rows = stmt.query_map(params![card.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, u64>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?))).map_err(fail)?;
+            let mut expected = BTreeMap::<(String, String), Vec<(String, String, u64, String)>>::new();
+            let mut flat = Vec::new();
+            let mut extra = Vec::new();
+            let mut types = HashSet::new();
+            let mut bytes = 0u64;
+            for row in rows {
+                let (id, name, kind, size, path, is_part) = row.map_err(fail)?;
+                if search_rows.remove(&(id, name.clone())) != Some(1) { return Err("search mismatch"); }
+                if quick_file_by_id(&conn, id).map_err(fail)?.path != path { return Err("file resolution mismatch"); }
+                bytes += size;
+                types.insert(kind.clone());
+                flat.push((name.clone(), kind.clone(), size, path.clone()));
+                if is_part {
+                    let folder = path.strip_suffix(&name).ok_or("path mismatch")?.to_owned();
+                    expected.entry((folder, stem_of(&name))).or_default().push((name, kind, size, path));
+                } else { extra.push((name, kind, size, path)); }
+            }
+            checked_files += flat.len();
+            let tuples = |files: &[ModelFile]| -> Vec<(String, String, u64, String)> {
+                files.iter().map(|f| (f.name.clone(), f.ftype.clone(), f.size, f.path.clone().unwrap_or_default())).collect()
+            };
+            if tuples(&full.files) != flat || tuples(&full.extras) != extra || card.file_count as usize != flat.len()
+                || full.file_count as usize != flat.len() || full.total_size != bytes || card.total_size != bytes
+                || full.file_types.iter().cloned().collect::<HashSet<_>>() != types
+                || card.file_types.iter().cloned().collect::<HashSet<_>>() != types {
+                return Err("file facts mismatch");
+            }
+            let mut actual = BTreeMap::<(String, String), Vec<(String, String, u64, String)>>::new();
+            for part in &full.parts {
+                for file in &part.files {
+                    let path = file.path.as_deref().ok_or("missing path")?;
+                    let folder = path.strip_suffix(&file.name).ok_or("path mismatch")?.to_owned();
+                    actual.entry((folder, stem_of(&file.name))).or_default().push((file.name.clone(), file.ftype.clone(), file.size, path.to_owned()));
+                }
+                if !part.files.is_empty() {
+                    let first = &part.files[0];
+                    let folder = first.path.as_deref().ok_or("missing path")?.strip_suffix(&first.name).ok_or("path mismatch")?;
+                    if part.files.iter().any(|f| f.path.as_deref().and_then(|p| p.strip_suffix(&f.name)) != Some(folder) || stem_of(&f.name) != stem_of(&first.name)) { return Err("group mismatch"); }
+                }
+            }
+            for v in expected.values_mut() { v.sort(); }
+            for v in actual.values_mut() { v.sort(); }
+            if actual != expected || card.parts_count as usize != expected.len() || full.parts_count as usize != expected.len()
+                || full.parts.iter().filter(|p| !p.files.is_empty()).count() != expected.len() { return Err("part count mismatch"); }
+        }
+        let file_count: usize = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0)).map_err(fail)?;
+        if checked_files == 0 || checked_files != file_count { return Err("file coverage mismatch"); }
+        let sql = [
+            "SELECT model_id,group_concat(DISTINCT type),SUM(CASE WHEN is_part THEN 1 ELSE 0 END) FROM files GROUP BY model_id",
+            "SELECT model_id,group_concat(DISTINCT type),COUNT(DISTINCT CASE WHEN is_part THEN rtrim(path,replace(path,'.','')) END) FROM files GROUP BY model_id",
+        ];
+        let read_sql = |query: &str| -> rusqlite::Result<HashMap<String, (Vec<String>, u32)>> {
+            let mut stmt = conn.prepare(query)?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, u32>(2)?)))?;
+            let mut out = HashMap::new();
+            for row in rows { let (id, types, count) = row?; out.insert(id, (types.map(|s| s.split(',').map(str::to_owned).collect()).unwrap_or_default(), count)); }
+            Ok(out)
+        };
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        let _ = read_sql(sql[0]).map_err(fail)?;
+        let _ = read_sql(sql[1]).map_err(fail)?;
+        let _ = file_facts(&conn).map_err(fail)?;
+        for _ in 0..5 {
+            let at = Instant::now(); let _ = read_sql(sql[0]).map_err(fail)?; times[0].push(at.elapsed().as_secs_f64() * 1000.0);
+            let at = Instant::now(); let b = read_sql(sql[1]).map_err(fail)?; times[1].push(at.elapsed().as_secs_f64() * 1000.0);
+            let at = Instant::now(); let c = file_facts(&conn).map_err(fail)?; times[2].push(at.elapsed().as_secs_f64() * 1000.0);
+            if b != c { return Err("aggregation mismatch"); }
+        }
+        for t in &mut times { t.sort_by(|a, b| a.total_cmp(b)); }
+        let at = Instant::now(); let _ = build_dataset(&conn).map_err(fail)?; let dataset_ms = at.elapsed().as_secs_f64() * 1000.0;
+        let (a, b, c) = (times[0][2], times[1][2], times[2][2]);
+        let slow = c - a >= b - a;
+        report.push(format!("models={} files={} A_ms={a:.4} B_ms={b:.4} C_ms={c:.4} dataset_ms={dataset_ms:.4}", dataset.models.len(), checked_files));
+        report.push(format!("C-A>=B-A: {}", u8::from(slow)));
+        if timing_gate && slow { return Err("timing gate"); }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs TROVE_FORMATS_PROBE_DB"]
+    fn formats_probe_private() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(location) = info.location() {
+                eprintln!("panic at {}:{}", location.file(), location.line());
+            } else {
+                eprintln!("panic at unknown location");
+            }
+        }));
+        let mut report = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let path = std::env::var_os("TROVE_FORMATS_PROBE_DB").ok_or("missing input")?;
+            formats_probe(Path::new(&path), true, &mut report)
+        })).unwrap_or(Err("panic"));
+        std::panic::set_hook(hook);
+        for line in report { println!("{line}"); }
+        if let Err(reason) = result { panic!("probe failed: {reason}"); }
+    }
+
+    #[test]
+    fn formats_probe_validates_counts_and_missing_input() {
+        let (temp, root, db) = scan_fixture("formats_probe");
+        tree(&root, &["model/sentinel.stl", "model/sentinel.obj", "model/other.stl", "model/note.txt"]);
+        scan(&db, &root, false).unwrap();
+        { let conn = db.lock().unwrap(); rebuild_fts(&conn).unwrap(); }
+        let path = temp.0.join("index.db");
+        let mut report = Vec::new();
+        assert!(formats_probe(&path, false, &mut report).is_ok());
+        assert!(!report.iter().any(|line| line.contains("sentinel") || line.contains("index.db") || line.contains("library")));
+        let damaged = temp.0.join("damaged.db");
+        duplicate(&path, &damaged).unwrap();
+        { let conn = Connection::open(&damaged).unwrap(); conn.execute("UPDATE models SET file_count=file_count+1", []).unwrap(); }
+        assert_eq!(formats_probe(&damaged, false, &mut Vec::new()), Err("file facts mismatch"));
+        let missing = temp.0.join("missing.db");
+        assert_eq!(formats_probe(&missing, false, &mut Vec::new()), Err("database error"));
+        assert!(!missing.exists());
     }
 
     #[test]

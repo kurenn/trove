@@ -117,6 +117,11 @@ const MODELS_RAW: RawModel[] = [
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 
+// The indexer sends a part's files in this order: STL, OBJ, 3MF, STEP, other, then size, then name.
+const FORMAT_RANK: Record<string, number> = { stl: 0, obj: 1, "3mf": 2, step: 3, stp: 3 };
+const byFormat = (a: ModelFile, b: ModelFile) =>
+  (FORMAT_RANK[a.type] ?? 4) - (FORMAT_RANK[b.type] ?? 4) || a.size - b.size || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
 const MULTI: Record<string, { name: string; geometry: GeometryKey }[]> = {
   m4: [{ name: "d20", geometry: "d20" }, { name: "d6", geometry: "cube" }, { name: "d10", geometry: "cube" }, { name: "d4", geometry: "cube" }],
   m5: [{ name: "Sun gear", geometry: "gear" }, { name: "Planet gear ×3", geometry: "gear" }, { name: "Ring carrier", geometry: "torusknot" }],
@@ -147,7 +152,7 @@ const MODELS: Model[] = MODELS_RAW.map((raw) => {
     extras = raw.files.filter((fl) => fl.type === "3mf" || fl.type === "step").slice(0, 1);
     files = [...parts.flatMap((p) => p.files), ...extras];
   } else {
-    parts = [{ id: raw.id + "-p0", name: raw.name, geometry: raw.geometry, color: raw.color, files: raw.files }];
+    parts = [{ id: raw.id + "-p0", name: raw.name, geometry: raw.geometry, color: raw.color, files: [...raw.files].sort(byFormat) }];
     extras = [];
   }
   return { ...raw, folder, parts, extras, files };

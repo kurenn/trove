@@ -22,6 +22,49 @@ Supersede rather than delete: write a new entry and say which one it replaces.
 
 ---
 
+## 2026-12-30 — Files that differ only in format are one part, grouped when the index is read
+
+**Decision:** Within a model, STL, OBJ, 3MF and STEP files whose stored paths match
+up to the extension are one part. The library card and the model page cut that key
+with the same function, `part_key`, each time they read. No grouping is stored, so
+there is no `SCAN_VERSION` bump and no reindex.
+
+The match is exact, capitals included, in the folder and in the name; the
+extension is not part of it. The key is cut from the stored text: the row's file
+name locates the last dot, so dots in folder names cannot count, and a Windows
+path gives the same key on any system.
+
+A part lists its files as STL, OBJ, 3MF, then STEP, and within a format by size
+and then name. The model page has one chosen file. The 3D view and Open folder
+use it, and a live measurement is dropped when it changes. The CAD button uses it
+too, unless it is a sliced `.gcode.3mf`; then it takes another file of the model,
+if one fits. The slicer prefers the model's first 3MF by name that is not a
+`.gcode.3mf`, whatever is chosen. Plates takes the first 3MF among the chosen
+file and then the part's own files, and otherwise the model's first 3MF.
+
+In the app, until a file has been measured, the page shows the model's stored
+size, or dashes when it has none. The stored size may come from another file,
+such as the mesh the thumbnail was made from.
+
+**Because:** Listing `arm.stl` and `arm.3mf` separately counts one name twice and
+repeats its row. Dropping one of the two without offering a choice would hide a
+mesh or project that may differ. Capitals are kept because `Arm.stl` and
+`arm.stl` can be two files on one disk.
+**Rejected:** Folding versions such as `_v1` and `_v2`: a name does not say
+whether a file replaces another or is another piece, and folding would hide files.
+Ignoring capitals, which would merge names a disk keeps apart. Storing the grouping
+at scan time, which needs a reindex. Counting parts in SQL with `rtrim`, which is a
+second rule beside the Rust one and was slower in a comparison on a real index. One
+query per model for the grid, which gives up its batched reads.
+**Unsure about:** The stored `multi-part` tag still counts printable files, not
+parts, so a model with one part in two formats carries it. Writing that model's
+rows again sets the tag again as long as it has more than one printable file. The
+card count reads every part file's row while the global database lock is held, so
+its cost grows with the number of part files.
+**Affects:** `part_key`, `file_facts` and `build_model_full` in
+`src-tauri/src/index.rs`; `src/data/dataset.ts`, `src/data/mock.ts`,
+`src/screens/Detail.tsx` and `src/styles/app.css`.
+
 ## 2026-12-29 — A folder is split only by the user's choice, kept in Trove's own database, and applied by reading that folder again
 
 **Decision:** A folder listed as one model, a library root included, is split only

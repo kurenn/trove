@@ -1,17 +1,17 @@
 /* Detail.tsx — model detail: live viewer, specs, parts, folder actions, similar. */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon, Avatar, Tag } from "../components/Icons";
 import { Thumb, Viewer3D, useImageFallback, type ViewerMode } from "../three/Viewer";
 import { MiniCard, StatusBadge } from "../components/cards";
-import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateProject, plateLabel, plateAriaLabel, platesSummary, slicerFile, cadFile } from "../data/dataset";
+import { useDataset, creatorById, collectionById, similar, modelDims, fmtDate, fmtSize, nModels, PRINT_STATUSES, printStatusOf, plateLabel, plateAriaLabel, platesSummary, resolve, pickRow, needsReset, dimsAfterPick, targets, fileKey, type Dims } from "../data/dataset";
 import { CollectionMenu } from "../components/CollectionMenu";
 import { SplitPanel, splitControls, useSplitDialog, type SplitControls } from "./SplitFolder";
 import { useApp } from "../lib/store";
 import { isTauri, api, revealInManager, copyText } from "../lib/tauri";
 import { fmtNum } from "../lib/format";
 import { mockSlicerStatus, mockProgramChoice, mockOpen } from "../data/mock";
-import type { Creator, Model, ModelFile, PrintStatus, SlicerStatus, ProgramChoice } from "../data/types";
+import type { Creator, Model, ModelFile, Part, PrintStatus, SlicerStatus, ProgramChoice } from "../data/types";
 
 const UNKNOWN_CREATOR: Creator = { id: "", name: "Unknown", handle: "", models: 0, blurb: "", tone: "var(--ink-3)" };
 
@@ -68,7 +68,7 @@ export function DetailScreen({ model }: { model: Model }) {
   const collection = collectionById(m.collection);
   const [mode, setMode] = useState<ViewerMode>("rotate");
   const [auto, setAuto] = useState(true);
-  const [realDims, setRealDims] = useState<{ w: number; d: number; h: number } | null>(null);
+  const [realDims, setRealDims] = useState<Dims | null>(null);
   // The live interactive mesh is loaded on demand (it streams the full file off
   // disk/NAS — slow for big models). Until then we show the cached image poster,
   // so opening a model is instant. Resets to the poster on each new model.
@@ -80,15 +80,28 @@ export function DetailScreen({ model }: { model: Model }) {
     ? m.parts
     : [{ id: m.id + "-p0", name: m.name, geometry: m.geometry, color: m.color, files: [] as ModelFile[] }];
   const partCount = m.partsCount ?? parts.length;
-  // Default to an STL part if present — binary STLs load reliably; a .3mf (often
-  // alphabetically first) can be slow/unparseable and would fall back to a shape.
-  const stlIdx = Math.max(0, parts.findIndex((p) => (p.files[0]?.type || "").toLowerCase() === "stl"));
-  const [sel, setSel] = useState(stlIdx);
+  // The one chosen file, by path or name. Null stands for the default, which
+  // prefers an STL: binary STLs load reliably, a .3mf can be slow or unparseable.
+  const [chosenKey, setChosenKey] = useState<string | null>(null);
   // Re-init on model change or new hydrated parts, not a status-only patch to full.
-  useEffect(() => { setSel(stlIdx); setRealDims(null); setShow3D(false); setShowAllParts(false); }, [m.id, full?.parts]);
-  const part = parts[sel] || parts[0];
-  const partFile = part.files[0];
-  const project = plateProject(m, part.files);
+  // Done during render, so no effect ever runs against the previous choice.
+  const [previous, setPrevious] = useState<[string, Part[] | undefined]>([m.id, full?.parts]);
+  if (needsReset(previous, m.id, full?.parts)) {
+    setPrevious([m.id, full?.parts]);
+    setChosenKey(null);
+    setRealDims(null);
+    setShow3D(false);
+    setShowAllParts(false);
+  }
+  const { partIndex, file: chosen, key: currentKey } = resolve(parts, chosenKey);
+  const part = parts[partIndex];
+  const pickFile = (nextKey: string | null) => {
+    setChosenKey(nextKey);
+    setRealDims(dimsAfterPick(currentKey, nextKey, realDims));
+  };
+  // The 3D view, Open folder, slicer, CAD and Plates take their file from here.
+  const target = targets(m, part, chosen, isTauri);
+  const project = target.plates;
   const projectKey = project?.path || project?.name;
   const plates = useApp((s) => s.plates);
   const pendingPlates = useApp((s) => s.platesPending);
@@ -162,7 +175,7 @@ export function DetailScreen({ model }: { model: Model }) {
   // Whether the selected part is a loadable mesh, and whether to show the demo
   // procedural shape. Procedural is ONLY for mock/browser data — a real on-disk
   // model with no renderable mesh (e.g. a .blend) shows its cached image instead.
-  const renderable = !!partFile?.path;
+  const renderable = !!target.view?.path;
   const procedural = !isTauri && !renderable;
   const blendOnly = !renderable && sourceFiles.some((f) => f.type === "blend");
   // Real bounds from the loaded mesh take priority over the demo volume estimate.
@@ -182,15 +195,15 @@ export function DetailScreen({ model }: { model: Model }) {
   };
 
   const openFolder = async () => {
-    if (isTauri && partFile?.path) {
-      try { await revealInManager(partFile.path); toast("Revealed in your file manager"); return; }
+    if (isTauri && target.reveal) {
+      try { await revealInManager(target.reveal); toast("Revealed in your file manager"); return; }
       catch (e) { toast(String(e)); return; }
     }
     toast("Revealed in your file manager");
   };
   // What each button hands over: Tauri needs a real path, the browser mock does not.
-  const slicerTarget = slicerFile(m, part.files, isTauri);
-  const cadTarget = cadFile(m, part.files, isTauri);
+  const slicerTarget = target.slicer;
+  const cadTarget = target.cad;
   // The saved slicer is named only once it has been read; until then (or if the read failed) it is "your slicer".
   const slicerName = slicer.state === "ready" ? slicer.status.name : "your slicer";
   const cadName = cad.state === "ready" && cad.choice ? cad.choice.name : "your CAD program";
@@ -295,14 +308,15 @@ export function DetailScreen({ model }: { model: Model }) {
                     color={part.color}
                     mode={mode}
                     autoRotate={auto && mode === "rotate"}
-                    filePath={partFile?.path}
-                    fileExt={partFile?.type}
-                    fileSize={partFile?.size}
+                    filePath={target.view?.path}
+                    fileExt={target.view?.type}
+                    fileSize={target.view?.size}
                     onDims={setRealDims}
                     fallbackImage={poster}
                   />
                   <div className="viewer-hint">{HINTS[mode]}</div>
-                  {parts.length > 1 && <div className="viewer-part-label"><Icon name="cube" size={13} /> {part.name}</div>}
+                  {(part.files.length > 1 || parts.length > 1) &&
+                    <div className="viewer-part-label"><Icon name="cube" size={13} /> {part.files.length > 1 ? target.view?.name : part.name}</div>}
                   <div className="viewer-toolbar">
                     <button className={"vtool" + (mode === "rotate" ? " is-active" : "")} onClick={() => setMode("rotate")}><Icon name="refresh" size={16} /> Rotate</button>
                     <button className={"vtool" + (mode === "measure" ? " is-active" : "")} onClick={() => setMode("measure")}><Icon name="ruler" size={16} /> Measure</button>
@@ -454,15 +468,25 @@ export function DetailScreen({ model }: { model: Model }) {
                   endless scroll; the selected part is always kept visible. */}
               {hydrating ? (
                 <div className="file-sub" style={{ padding: "10px 2px" }}>Loading parts…</div>
-              ) : parts.slice(0, showAllParts ? parts.length : Math.max(PART_CAP, sel + 1)).map((p, i) =>
-                <button key={p.id} className={"part-row" + (i === sel ? " active" : "")} onClick={() => setSel(i)}>
-                  <Thumb geometry={p.geometry} color={p.color} className="part-thumb" real={!!p.files[0]?.path} />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="file-name">{p.name}</div>
-                    <div className="file-sub">{p.files.map((fl) => fl.type.toUpperCase()).join(" · ")} · {fmtSize(p.files.reduce((n, fl) => n + fl.size, 0))}</div>
-                  </div>
-                  {i === sel && <Icon name="eye" size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />}
-                </button>
+              ) : parts.slice(0, showAllParts ? parts.length : Math.max(PART_CAP, partIndex + 1)).map((p, i) =>
+                <Fragment key={p.id}>
+                  <button className={"part-row" + (i === partIndex ? " active" : "")} onClick={() => pickFile(pickRow(parts, currentKey, i))}>
+                    <Thumb geometry={p.geometry} color={p.color} className="part-thumb" real={!!p.files[0]?.path} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="file-name">{p.name}</div>
+                      <div className="file-sub">{p.files.map((fl) => fl.type.toUpperCase()).join(" · ")} · {fmtSize(p.files.reduce((n, fl) => n + fl.size, 0))}</div>
+                    </div>
+                    {i === partIndex && <Icon name="eye" size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />}
+                  </button>
+                  {i === partIndex && p.files.length > 1 &&
+                    <label className="part-format">
+                      Format
+                      <select className="input" aria-label={`Format of ${p.name}`} value={currentKey ?? ""} onChange={(e) => pickFile(e.target.value)}>
+                        {p.files.map((fl) => <option key={fileKey(fl)} value={fileKey(fl)}>{fl.name} · {fmtSize(fl.size)}</option>)}
+                      </select>
+                    </label>
+                  }
+                </Fragment>
               )}
             </div>
             {parts.length > PART_CAP &&

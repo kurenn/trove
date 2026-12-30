@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { SLICERS, slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary, fmtSize, nModels } from "./dataset";
+import { SLICERS, slicerFile, cadFile, slicerId, isGcodeProject, similar, applyFilters, isReal, partCount, fileCount, librariesNeedingReindex, printStatusOf, printStatusLabel, PRINT_STATUS_LABELS, PRINT_STATUSES, countPrintStatuses, plateProject, plateLabel, plateAriaLabel, platesSummary, fmtSize, nModels, defaultKey, resolve, pickRow, needsReset, dimsAfterPick, targets } from "./dataset";
 import { fmtNum } from "../lib/format";
 import { useApp } from "../lib/store";
-import { MOCK_DATASET } from "./mock";
-import { DEFAULT_FILTERS, type Filters, type Model, type GeometryKey, type Library } from "./types";
+import { MOCK_DATASET, mockSeedFrom, mockFixtureModel, mockGetSplitFolder } from "./mock";
+import { DEFAULT_FILTERS, type Filters, type Model, type ModelFile, type Part, type GeometryKey, type Library } from "./types";
 
 function library(over: Partial<Library> = {}): Library {
   return { id: "l1", name: "Lib", type: "local", path: "/tmp/x", models: 0, files: 0, status: "watching", last: "", ...over };
@@ -449,6 +449,165 @@ describe("handoff file selection", () => {
   it("isGcodeProject is case-insensitive", () => {
     expect(isGcodeProject("A.GCODE.3MF")).toBe(true);
     expect(isGcodeProject("A.3mf")).toBe(false);
+  });
+});
+
+const listed = (name: string, type: string, path?: string, size = 1): ModelFile => ({ name, type, size, path });
+const partOf = (id: string, files: ModelFile[]): Part => ({ id, name: id, geometry: "cube", color: "#000", files });
+
+describe("choosing a part and its file", () => {
+  it("opens on the first STL-headed part, else the first part, and reports the key it resolved", () => {
+    expect(defaultKey([])).toBeNull();
+    expect(resolve([], null)).toEqual({ partIndex: 0, file: undefined, key: null });
+    const empty = partOf("m-p0", []);
+    expect(resolve([empty], null), "surrogate").toEqual({ partIndex: 0, file: undefined, key: "m-p0" });
+
+    const many = [
+      ...Array.from({ length: 11 }, (_, i) => partOf(`p${i}`, [listed(`o${i}.obj`, "obj")])),
+      partOf("p11", [listed("late.STL", "STL")]),
+    ];
+    expect(resolve(many, null)).toMatchObject({ partIndex: 11, key: "late.STL" });
+
+    const noStl = [partOf("a", [listed("a.3mf", "3mf", "/a.3mf")]), partOf("b", [listed("b.obj", "obj", "/b.obj")])];
+    expect(resolve(noStl, null)).toEqual({ partIndex: 0, file: noStl[0].files[0], key: "/a.3mf" });
+    expect(resolve(noStl, "/gone.stl")).toEqual({ partIndex: 0, file: noStl[0].files[0], key: "/a.3mf" });
+    // A part that has files is not addressed by its id.
+    expect(resolve(noStl, "b")).toMatchObject({ partIndex: 0, key: "/a.3mf" });
+  });
+
+  it("selects a row without files by its id", () => {
+    mockSeedFrom(new URLSearchParams("nosliceable=1"));
+    try {
+      const dice = mockFixtureModel(MOCK_DATASET.MODELS.find((m) => m.id === "m4")!);
+      expect(dice.parts.slice(0, 2).map((p) => [p.name, p.files.length])).toEqual([["d20", 0], ["d6", 0]]);
+      const key = pickRow(dice.parts, resolve(dice.parts, null).key, 1);
+      expect(resolve(dice.parts, key), "d6 row").toEqual({ partIndex: 1, file: undefined, key: "m4-p1" });
+    } finally {
+      mockSeedFrom(new URLSearchParams());
+    }
+  });
+  it("resets for another model or new hydrated parts, not for a patch that keeps them", () => {
+    const parts = [partOf("p0", [])];
+    const previous: [string, Part[] | undefined] = ["m", parts];
+    expect(needsReset(previous, "other", parts), "another model").toBe(true);
+    expect(needsReset(previous, "m", [...parts]), "replaced parts").toBe(true);
+    // A status patch makes a new record around the same parts array.
+    const patched: Model = { ...model({ parts }), printStatus: "printed" };
+    expect(needsReset(previous, "m", patched.parts), "status patch").toBe(false);
+    expect(needsReset(previous, "m", undefined), "eviction").toBe(true);
+    expect(needsReset(["m", undefined], "m", parts), "hydration").toBe(true);
+    expect(needsReset(["m", undefined], "m", undefined), "still slim").toBe(false);
+  });
+
+  it("drops the measurement when the resolved file changes, and only then", () => {
+    const parts = [
+      partOf("p0", [listed("a.stl", "stl", "/a.stl"), listed("a.3mf", "3mf", "/a.3mf")]),
+      partOf("p1", [listed("b.stl", "stl", "/b.stl")]),
+    ];
+    const measured = { w: 1, d: 2, h: 3 };
+    const current = resolve(parts, null).key;
+    expect(current).toBe("/a.stl");
+    expect(dimsAfterPick(current, "/a.3mf", measured), "another format").toBeNull();
+    expect(dimsAfterPick(current, pickRow(parts, current, 1), measured), "another row").toBeNull();
+    expect(dimsAfterPick(current, pickRow(parts, current, 0), measured), "same row").toBe(measured);
+    expect(dimsAfterPick(resolve(parts, "/gone").key, "/a.stl", measured), "same file").toBe(measured);
+  });
+
+  it("hands the chosen mesh to both programs, not its siblings", () => {
+    const part = partOf("p0", [
+      listed("arm.stl", "stl", "/arm.stl"), listed("arm.obj", "obj", "/arm.obj"), listed("arm.step", "step", "/arm.step"),
+    ]);
+    const got = targets(model({ files: part.files, parts: [part] }), part, part.files[1], true);
+    expect(got.slicer?.path, "slicer").toBe("/arm.obj");
+    expect(got.cad?.path, "CAD").toBe("/arm.obj");
+  });
+
+  it("keeps the exact file among siblings of one type, equal leaf names and pathless names", () => {
+    const parts = [
+      partOf("p0", [listed("arm.stl", "stl", "/a/arm.stl", 10), listed("arm.STL", "STL", "/a/arm.STL", 20)]),
+      partOf("p1", [listed("arm.stl", "stl", "/b/arm.stl", 30)]),
+      partOf("p2", [listed("leg.stl", "stl", "", 40), listed("leg.3mf", "3mf", "", 50)]),
+    ];
+    const shown = (key: string) => {
+      const got = resolve(parts, key);
+      const { view, reveal } = targets(model(), parts[got.partIndex], got.file, true);
+      return [got.key, got.partIndex, view?.path, view?.type, view?.size, reveal];
+    };
+    expect(shown("/a/arm.STL"), "same type").toEqual(["/a/arm.STL", 0, "/a/arm.STL", "STL", 20, "/a/arm.STL"]);
+    expect(shown("/b/arm.stl"), "same leaf name").toEqual(["/b/arm.stl", 1, "/b/arm.stl", "stl", 30, "/b/arm.stl"]);
+    expect(shown("leg.3mf"), "no path").toEqual(["leg.3mf", 2, "", "3mf", 50, ""]);
+
+    expect(pickRow(parts, "/a/arm.STL", 0), "re-click").toBe("/a/arm.STL");
+    expect(pickRow(parts, "leg.3mf", 2), "re-click").toBe("leg.3mf");
+    expect(pickRow(parts, "/a/arm.STL", 2), "another row").toBe("leg.stl");
+    expect(pickRow(parts, "leg.3mf", 0), "another row").toBe("/a/arm.stl");
+    expect(defaultKey([parts[1]])).toBe("/b/arm.stl");
+  });
+
+  it("gives the slicer, CAD and Plates each their own priority", () => {
+    const [b, a, c] = [listed("b.3mf", "3mf", "/b.3mf"), listed("a.3mf", "3mf", "/a.3mf"), listed("c.3mf", "3mf", "/c.3mf")];
+    const arm = listed("arm.stl", "stl", "/arm.stl");
+    const parts = [partOf("b", [b]), partOf("a", [a]), partOf("c", [c]), partOf("arm", [arm])];
+    const m = model({ files: [b, a, c, arm], parts });
+    const project = targets(m, parts[2], c, true);
+    expect([project.slicer, project.cad, project.plates].map((f) => f?.name), "another project chosen")
+      .toEqual(["a.3mf", "c.3mf", "c.3mf"]);
+    const mesh = targets(m, parts[3], arm, true);
+    expect([mesh.slicer, mesh.cad, mesh.plates].map((f) => f?.name), "an STL chosen")
+      .toEqual(["a.3mf", "arm.stl", "b.3mf"]);
+  });
+
+  it("shows the selected part's own project in Plates, the chosen one first", () => {
+    const base = listed("base.3mf", "3mf", "/base.3mf");
+    const stl = listed("arm.stl", "stl", "/arm.stl");
+    const project = listed("arm.3mf", "3mf", "/arm.3mf");
+    const variant = listed("arm.3MF", "3MF", "/arm.3MF");
+    const leg = listed("leg.stl", "stl", "/leg.stl");
+    const arm = partOf("arm", [stl, project, variant]);
+    const legPart = partOf("leg", [leg]);
+    const m = model({ files: [base, stl, project, variant, leg], parts: [partOf("base", [base]), arm, legPart] });
+    expect(targets(m, arm, stl, true).plates?.name, "STL chosen").toBe("arm.3mf");
+    expect(targets(m, arm, project, true).plates?.name, "project chosen").toBe("arm.3mf");
+    expect(targets(m, arm, variant, true).plates?.name, "second project chosen").toBe("arm.3MF");
+    expect(targets(m, legPart, leg, true).plates?.name, "part without a project").toBe("base.3mf");
+  });
+
+  it("keeps the program helpers' eligibility rules", () => {
+    const sliced = listed("arm.gcode.3mf", "3mf", "/arm.gcode.3mf");
+    const only = partOf("p0", [sliced]);
+    expect(targets(model({ files: [sliced], parts: [only] }), only, sliced, true), "sliced project")
+      .toEqual({ view: sliced, reveal: "/arm.gcode.3mf", slicer: null, cad: null, plates: sliced });
+
+    const bare = listed("arm.stl", "stl");
+    const other = listed("leg.stl", "stl", "/leg.stl");
+    const part = partOf("p0", [bare]);
+    const m = model({ files: [bare, other], parts: [part, partOf("p1", [other])] });
+    const real = targets(m, part, bare, true);
+    expect([real.view, real.reveal, real.slicer, real.cad], "no path").toEqual([bare, undefined, other, other]);
+    const mock = targets(m, part, bare, false);
+    expect([mock.slicer, mock.cad], "pathless mock").toEqual([bare, bare]);
+  });
+
+  it("ranks a mock part's files on a copy, with one key per member", async () => {
+    const byId = (id: string) => MOCK_DATASET.MODELS.find((m) => m.id === id)!;
+    const names = (files: ModelFile[]) => files.map((f) => f.name);
+    expect(names(byId("m1").files), "m1 flat order").toEqual(["helix_vase.3mf", "helix_vase.stl"]);
+    expect(names(byId("m7").files), "m7 flat order").toEqual(["bracket.step", "bracket.3mf"]);
+    expect(names(byId("m1").parts[0].files), "m1 members").toEqual(["helix_vase.stl", "helix_vase.3mf"]);
+    expect(names(byId("m7").parts[0].files), "m7 members").toEqual(["bracket.3mf", "bracket.step"]);
+
+    mockSeedFrom(new URLSearchParams("split=1"));
+    try {
+      const split = await mockGetSplitFolder("l1", "hearth_home/succulent_planter_trio");
+      expect(split.members.map((m) => m.rel), "m10 split").toEqual(["planter_small.3mf", "planter_medium.3mf", "planter_large.3mf"]);
+    } finally {
+      mockSeedFrom(new URLSearchParams());
+    }
+
+    for (const m of MOCK_DATASET.MODELS) {
+      const members = m.parts.flatMap((p) => p.files);
+      expect(new Set(members.map((f) => f.path || f.name)).size, `${m.id} keys`).toBe(members.length);
+    }
   });
 });
 
