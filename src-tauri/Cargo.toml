@@ -22,14 +22,14 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 walkdir = "2"
 jwalk = "0.8"
 crossbeam-channel = "0.5"
 base64 = "0.22"
 notify = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 zstd = "0.13"
 flate2 = "1"
 

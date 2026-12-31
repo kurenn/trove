@@ -14,6 +14,7 @@ The section for each version becomes that version's GitHub release notes.
 ### Fixed
 - **Messages at the bottom of the window are easier to read.** They are now centred instead of starting at the middle. Long ones used to disappear after the same 2.2 seconds as short ones; now they stay longer, according to their length.
 - **Stop really stops a scan.** Before, Trove went on saving the rest if you pressed Stop after it had read the folders. Now it stops there and keeps what it had already saved. Stop also works for the scans Trove starts by itself when a watched folder changes.
+- **Security fixes in the packages Trove uses.** Updated the secure connection code behind in-app updates, the database engine and the code that reads 3MF files.
 
 ## [2.4.0]
 ### Added
