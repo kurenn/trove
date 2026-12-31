@@ -11,24 +11,24 @@
 //! - `zip_preflight` is a fast reject. It reads the end of the file and
 //!   refuses archives whose end-of-central-directory (EOCD) and zip64
 //!   records claim more entries or directory bytes than the limits allow.
-//!   It is not a complete check: the zip crate searches the whole file
-//!   backwards and can settle on an EOCD the preflight never looked at.
-//! - The byte-limited reader is the bound. `ZipArchive::new` reads through
-//!   `CappedReader`, which fails every read once the construction cap is
-//!   used up, and the archive's entry count is checked after construction.
+//!   It is not a complete check: zip 9 searches a slightly larger tail
+//!   and can find an EOCD the preflight never looked at. It may also scan
+//!   forward through file bytes to find a claimed central directory.
+//! - The byte-limited reader is the bound. Both archive-opening attempts
+//!   read through `CappedReader` under one construction cap; the entry count
+//!   is checked afterward.
 //! - Entry reads (config, previews) go through `read_bounded`: one per-entry
 //!   limit and one budget shared by the whole request.
 //! - Preview images are decoded under dimension and allocation limits.
 //!
-//! The read cap bounds the bytes read during construction. It does not bound
-//! the crate's up-front capacity reservations, which it sizes from a
-//! candidate's own claims; those pages stay untouched, so resident memory
-//! stays within the cap. A hard file-length bound is a separate decision.
+//! The read cap bounds bytes read during construction, not all memory
+//! reserved from a candidate's claims. A hard file-length or allocation bound
+//! is a separate decision.
 //!
 //! The module is pure: no Tauri, database, cache or file writes. It is not
 //! called from the app until the plates command is added.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -63,13 +63,11 @@ const ZIP64_RECORD_MIN: u64 = 56;
 // Longest accepted span from a zip64 record to its locator: the fixed record
 // plus the largest extensible data sector a tail can hold.
 const ZIP64_SPAN_MAX: u64 = ZIP64_RECORD_MIN + 65_535;
-// `ZipArchive::new` reads the comment twice (131,070 bytes) and one 30-byte
-// local header per entry (122,880 bytes) beyond the directory: about 254 KB.
-// The cap's `TAIL_BYTES + ZIP64_RECORD_MIN` terms (65,633 bytes) cover part of
-// that, and 256 KiB covers the rest. Measured worst case: a directory of
-// exactly `cd_bytes`, a 65,535-byte comment and a zip64 record with maximal
-// extensible data reads 321,636 bytes beyond `cd_bytes`; the cap allows
-// 327,777, leaving about 6 KB. A smaller slack (190 KiB) rejects that archive.
+// Zip 9 scans the tail and parses each candidate EOCD comment once; its constructor
+// reads central headers but no local headers. On maximal-comment test archives
+// with a full directory, construction reads 132,121 bytes beyond `cd_bytes`
+// for zip32 and 197,732 for zip64, of 327,777 allowed. Zip can also scan
+// forward for a directory. The slack was sized for zip 2 and is kept.
 const ARCHIVE_READ_SLACK: u64 = 256 * 1024;
 
 /// Every limit the reader applies; `PLATE_LIMITS` holds the production values
@@ -355,9 +353,33 @@ impl<R: Seek> Seek for CappedReader<R> {
     }
 }
 
-type PlateArchive = zip::ZipArchive<CappedReader<BufReader<File>>>;
+// Both attempts share one underlying reader, including any armed read cap.
+pub(crate) struct SharedZipReader<R>(Rc<RefCell<R>>);
 
-/// Bytes `ZipArchive::new` may read from the file: the central directory, the
+impl<R> Clone for SharedZipReader<R> {
+    fn clone(&self) -> Self { Self(Rc::clone(&self.0)) }
+}
+
+impl<R: Read> Read for SharedZipReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.borrow_mut().read(buf) }
+}
+
+impl<R: Seek> Seek for SharedZipReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.0.borrow_mut().seek(pos) }
+}
+
+// Try Known(0) first: zip 9 can guess the wrong directory start and reject valid
+// archives with ZIP64 records and real values in the classic end record.
+// Fall back to detection for archives with bytes in front.
+pub(crate) fn open_zip<R: Read + Seek>(reader: R) -> zip::result::ZipResult<zip::ZipArchive<SharedZipReader<R>>> {
+    let reader = SharedZipReader(Rc::new(RefCell::new(reader)));
+    let config = zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0), ..Default::default() };
+    zip::ZipArchive::with_config(config, reader.clone()).or_else(|_| zip::ZipArchive::new(reader))
+}
+
+type PlateArchive = zip::ZipArchive<SharedZipReader<CappedReader<BufReader<File>>>>;
+
+/// Bytes both archive-opening attempts may read in total: the directory, the
 /// tail it searches for the EOCD, a zip64 record and the measured slack.
 fn construction_cap(limits: &PlateLimits) -> u64 {
     limits
@@ -418,8 +440,8 @@ thread_local! {
 }
 
 /// Opens the project file as a zip archive and returns it with the bytes
-/// `ZipArchive::new` read. Preflight runs first; construction is byte-limited
-/// by `construction_cap`, and an archive with more than `limits.entries`
+/// both archive-opening attempts read. Preflight runs first; both attempts share
+/// `construction_cap`, and an archive with more than `limits.entries`
 /// entries is refused even if the crate built it. The cap is lifted once the
 /// archive exists: entry reads have their own bounds.
 fn open_archive(
@@ -443,7 +465,7 @@ fn open_archive(
         PlateError::Other
     })?;
     cap.arm(construction_cap(limits));
-    let zip = zip::ZipArchive::new(reader).map_err(|e| {
+    let zip = open_zip(reader).map_err(|e| {
         eprintln!("[plates] {}: cannot open archive ({e})", path.display());
         PlateError::Other
     })?;
@@ -481,7 +503,7 @@ pub(crate) fn read_3mf_plates_with(
     let names: Vec<String> = zip
         .file_names()
         .take(limits.entries.min(usize::MAX as u64) as usize)
-        .map(str::to_owned)
+        .filter_map(|name| name.ok().map(|name| name.into_owned()))
         .collect();
     let cfg = names
         .iter()
@@ -618,6 +640,44 @@ fn plate_png_index(entry: &str) -> Option<u32> {
     let lower = entry.to_lowercase();
     let file = lower.rsplit('/').next()?;
     file.strip_prefix("plate_")?.strip_suffix(".png")?.parse().ok()
+}
+
+#[cfg(test)]
+pub(crate) fn plain_zip64_picture() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([20, 40, 60])));
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+}
+
+#[cfg(test)]
+pub(crate) fn plain_zip64_project() -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("Metadata/model_settings.config", options).unwrap();
+    writer.write_all(b"<plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"plater_name\" value=\"boat\"/></plate>").unwrap();
+    writer.start_file("Metadata/plate_1.png", options).unwrap();
+    writer.write_all(&plain_zip64_picture()).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let end = bytes.len() - 22;
+    let size = u32::from_le_bytes(bytes[end + 12..end + 16].try_into().unwrap()) as u64;
+    let offset = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as u64;
+    let mut out = bytes[..end].to_vec();
+    out.extend(0x06064b50u32.to_le_bytes());
+    out.extend(44u64.to_le_bytes());
+    out.extend([45u8, 0, 45, 0]);
+    out.extend([0u8; 8]);
+    out.extend(2u64.to_le_bytes());
+    out.extend(2u64.to_le_bytes());
+    out.extend(size.to_le_bytes());
+    out.extend(offset.to_le_bytes());
+    out.extend(0x07064b50u32.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend((end as u64).to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend(&bytes[end..]);
+    out
 }
 
 #[cfg(test)]
@@ -814,8 +874,7 @@ mod tests {
 
     /// Nine real entries, then zeros, then a final EOCD the zip crate rejects
     /// (central directory offset past the file) but the preflight reads as
-    /// harmless. The real EOCD is `gap` bytes before the end of the file, so
-    /// the crate only finds it by walking back over everything in between.
+    /// harmless. Its real EOCD is `gap + 44` bytes before the file end.
     fn far_eocd_zip(gap: usize) -> Vec<u8> {
         let mut v = zip_entries(9);
         v.extend(vec![0u8; gap]);
@@ -889,22 +948,31 @@ mod tests {
     }
 
     #[test]
-    fn far_eocd_is_stopped_by_the_read_cap() {
-        // Reaches past the cap: the crate must give up on the byte limit.
+    fn forward_directory_scan_is_stopped_by_the_read_cap() {
+        // A bogus zero directory offset and size makes zip 9 scan forward.
         let gap = construction_cap(&SMALL) as usize + 1000;
-        let bytes = far_eocd_zip(gap);
+        let mut bytes = vec![0u8; gap];
+        bytes.extend(zip_entries(1));
+        let e = bytes.len() - 22;
+        bytes[e + 12..e + 20].fill(0);
         assert_eq!(preflight(bytes.clone(), &SMALL).unwrap().entries, 1);
         let f = fixture(&bytes);
         reset_constructed();
         assert!(matches!(read_3mf_plates_with(&f.0, &SMALL), Err(PlateError::Other)));
         assert_eq!(constructed(), 0);
+        let file = File::open(&f.0).unwrap();
+        assert_eq!(zip::ZipArchive::new(BufReader::new(file)).unwrap().len(), 1);
+
+        // A real EOCD well outside zip 9's search window is not reached.
+        let far = far_eocd_zip(gap);
+        assert!(zip::ZipArchive::new(Cursor::new(far)).is_err());
     }
 
     #[test]
     fn far_eocd_within_cap_is_stopped_by_the_entry_count() {
-        // Just outside the preflight window but inside the read cap: the crate
-        // builds a 9-entry archive, which the post-construction check refuses.
-        let gap = EOCD_SCAN_BYTES as usize + 100;
+        // At 65,560 bytes from the end, the real EOCD is outside preflight's
+        // window but inside zip 9's search window. The post-check refuses it.
+        let gap = 65_560 - 44;
         assert!(gap as u64 + 1000 < construction_cap(&SMALL));
         let bytes = far_eocd_zip(gap);
         assert_eq!(preflight(bytes.clone(), &SMALL).unwrap().entries, 1);
@@ -957,7 +1025,7 @@ mod tests {
             assert!(used > 0, "construction reads the file");
             assert!(used < construction_cap(limits), "used {used} of cap");
         }
-        // The longest comment a zip can carry is read twice.
+        // The longest comment a zip can carry is parsed once per EOCD candidate.
         let mut long_comment = bytes.clone();
         let at = long_comment.len() - 2;
         long_comment[at..].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -969,7 +1037,7 @@ mod tests {
 
     #[test]
     fn entry_reads_are_not_limited_by_the_construction_cap() {
-        // The read cap applies to `ZipArchive::new` only: a preview bigger than
+        // The cap applies to archive construction only: a preview bigger than
         // the whole construction cap still reads (entry reads have their own
         // per-entry and total bounds).
         let png = vec![9u8; construction_cap(&SMALL) as usize + 4096];
@@ -1057,6 +1125,50 @@ mod tests {
         assert!(p.plates[0].png.is_none());
         assert_eq!(p.plates[1].png.as_deref(), Some(&b"fine"[..]));
         assert_eq!(p.consumed, 10 + 4, "the corrupt entry's bytes stay charged");
+    }
+
+    #[test]
+    fn plain_zip64_deflated_project_reads_plate_and_preview() {
+        let f = fixture(&plain_zip64_project());
+        let project = read_3mf_plates_with(&f.0, &SMALL).unwrap();
+        assert_eq!(project.plates[0].name, "boat");
+        assert_eq!(project.plates[0].png.as_deref(), Some(plain_zip64_picture().as_slice()));
+    }
+
+    #[test]
+    fn prefixed_project_uses_offset_fallback() {
+        let mut bytes = b"foreign".to_vec();
+        bytes.extend(project_zip(&[("Metadata/model_settings.config", b"<plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"plater_name\" value=\"boat\"/></plate>")]));
+        let f = fixture(&bytes);
+        assert_eq!(read_3mf_plates_with(&f.0, &SMALL).unwrap().plates[0].name, "boat");
+    }
+
+    #[test]
+    fn cp437_folder_settings_are_read() {
+        let config = b"<plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"plater_name\" value=\"boat\"/></plate>";
+        let mut bytes = project_zip(&[("x/Metadata/model_settings.config", config)]);
+        let placeholder = b"x/Metadata/model_settings.config";
+        let positions: Vec<_> = bytes.windows(placeholder.len()).enumerate()
+            .filter_map(|(i, w)| (w == placeholder).then_some(i)).collect();
+        assert_eq!(positions.len(), 2);
+        for i in positions { bytes[i] = 0x82; } // CP437 é, in both headers
+        let f = fixture(&bytes);
+        let project = read_3mf_plates_with(&f.0, &SMALL).unwrap();
+        assert_eq!(project.plates[0].name, "boat");
+    }
+
+    #[test]
+    fn only_used_local_headers_need_to_be_readable() {
+        let config = b"<plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"plater_name\" value=\"boat\"/></plate>";
+        let mut bytes = project_zip(&[("unused", b"x"), ("Metadata/model_settings.config", config)]);
+        bytes[0] = 0;
+        let f = fixture(&bytes);
+        assert_eq!(read_3mf_plates_with(&f.0, &SMALL).unwrap().plates[0].name, "boat");
+
+        let mut bytes = project_zip(&[("Metadata/model_settings.config", config)]);
+        bytes[0] = 0;
+        let f = fixture(&bytes);
+        assert!(matches!(read_3mf_plates_with(&f.0, &SMALL), Err(PlateError::Other)));
     }
 
     #[test]

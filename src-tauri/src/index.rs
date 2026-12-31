@@ -2066,9 +2066,9 @@ fn write_scaled(img: image::DynamicImage, out: &Path, max: u32) -> Result<(), St
 fn extract_3mf_thumbnail(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
-    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let mut zip = crate::plates::open_zip(std::io::BufReader::new(file)).ok()?;
     let names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(|name| name.into_owned())))
         .filter(|n| n.to_lowercase().ends_with(".png"))
         .collect();
     if names.is_empty() {
@@ -4554,7 +4554,7 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         assert_eq!(files.iter().map(|f| (f.size, f.ftype.as_str())).collect::<Vec<_>>(), vec![(2, "stl"), (2, "stl"), (9, "stl")]);
         assert_eq!(files.iter().map(|f| f.path.as_deref().unwrap()).collect::<Vec<_>>(), vec!["/d/x.Stl", "/d/x.stl", "/d/x.STL"]);
         let native_path = &stl_thumb_candidates(&conn, "lib").unwrap()[0].1;
-        let native_size: u64 = conn.query_row("SELECT size FROM files WHERE path=?1", params![native_path], |r| r.get(0)).unwrap();
+        let native_size = u64::try_from(conn.query_row("SELECT size FROM files WHERE path=?1", params![native_path], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
         assert_eq!(native_size, files[0].size);
     }
 
@@ -4614,7 +4614,7 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
         let dataset = build_dataset(&conn).map_err(fail)?;
         if dataset.models.is_empty() { return Err("empty database"); }
-        let model_count: usize = conn.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).map_err(fail)?;
+        let model_count = usize::try_from(conn.query_row("SELECT count(*) FROM models", [], |r| r.get::<_, i64>(0)).map_err(fail)?).map_err(|_| "invalid model count")?;
         if dataset.models.len() != model_count { return Err("model coverage mismatch"); }
         let mut search_rows = HashMap::<(i64, String), usize>::new();
         {
@@ -4626,7 +4626,7 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         for card in &dataset.models {
             let full = build_model_full(&conn, &card.id).map_err(fail)?.ok_or("missing model")?;
             let mut stmt = conn.prepare("SELECT id,name,type,size,path,is_part FROM files WHERE model_id=?1 ORDER BY id").map_err(fail)?;
-            let rows = stmt.query_map(params![card.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, u64>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?))).map_err(fail)?;
+            let rows = stmt.query_map(params![card.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?))).map_err(fail)?;
             let mut expected = BTreeMap::<(String, String), Vec<(String, String, u64, String)>>::new();
             let mut flat = Vec::new();
             let mut extra = Vec::new();
@@ -4634,6 +4634,7 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
             let mut bytes = 0u64;
             for row in rows {
                 let (id, name, kind, size, path, is_part) = row.map_err(fail)?;
+                let size = u64::try_from(size).map_err(|_| "invalid file size")?;
                 if search_rows.remove(&(id, name.clone())) != Some(1) { return Err("search mismatch"); }
                 if quick_file_by_id(&conn, id).map_err(fail)?.path != path { return Err("file resolution mismatch"); }
                 bytes += size;
@@ -4672,7 +4673,7 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
             if actual != expected || card.parts_count as usize != expected.len() || full.parts_count as usize != expected.len()
                 || full.parts.iter().filter(|p| !p.files.is_empty()).count() != expected.len() { return Err("part count mismatch"); }
         }
-        let file_count: usize = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0)).map_err(fail)?;
+        let file_count = usize::try_from(conn.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0)).map_err(fail)?).map_err(|_| "invalid file count")?;
         if checked_files == 0 || checked_files != file_count { return Err("file coverage mismatch"); }
         let sql = [
             "SELECT model_id,group_concat(DISTINCT type),SUM(CASE WHEN is_part THEN 1 ELSE 0 END) FROM files GROUP BY model_id",
@@ -6507,6 +6508,15 @@ fn group_models(root: &Path, dirs: &BTreeMap<PathBuf, (Vec<ScannedFile>, i64)>) 
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn plain_zip64_thumbnail_is_read() {
+        let root = TempRoot(std::env::temp_dir().join(format!("trove_plain_zip64_{}", std::process::id())));
+        fs::create_dir_all(&root.0).unwrap();
+        let path = root.0.join("project.3mf");
+        fs::write(&path, crate::plates::plain_zip64_project()).unwrap();
+        assert_eq!(extract_3mf_thumbnail(&path).as_deref(), Some(crate::plates::plain_zip64_picture().as_slice()));
     }
 
     // A minimal multi-plate slicer project, like Bambu Studio writes: a config naming
